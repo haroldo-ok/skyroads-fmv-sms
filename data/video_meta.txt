@@ -1,0 +1,4 @@
+frames 440
+tiles 7308
+banks 19
+maxdelta 88

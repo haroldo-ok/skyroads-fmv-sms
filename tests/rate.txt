@@ -1,0 +1,10 @@
+symbols release/skyroads.noi
+run 30
+print frame_ctr
+hold up
+run 300
+print frame_ctr
+print vid_pos
+run 300
+print frame_ctr
+print vid_pos

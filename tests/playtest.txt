@@ -1,0 +1,76 @@
+# SkyRoads SMS -- level 1 FMV port, full playtest
+symbols release/skyroads.noi
+
+echo === boot ===
+run 30
+expectvdp display 1
+expectcolors 8
+screenshot shots/boot.ppm
+expect ship_x == 32768
+expect ship_y == 10240
+expect game_over == 0
+expect shown_pos == 24
+
+echo === throttle: the video must follow the physics ===
+hold up
+run 120
+print ship_speed
+print vid_pos
+expect vid_pos > 25
+print shown_pos
+screenshot shots/run1.ppm
+
+run 300
+print vid_pos
+expect vid_pos > 45
+print shown_pos
+screenshot shots/run2.ppm
+expectcolors 8
+
+echo === steering moves the ship ===
+hold up+left
+run 40
+print ship_x
+expect ship_x < 32768
+screenshot shots/steer_left.ppm
+hold up+right
+run 80
+print ship_x
+screenshot shots/steer_right.ppm
+
+echo === jump ===
+hold up
+run 30
+tap 1
+run 20
+print ship_y
+screenshot shots/jump.ppm
+
+echo === deep into the level ===
+hold up
+run 600
+print vid_pos
+print ship_z
+print fuel_lvl
+print oxy_lvl
+print game_over
+screenshot shots/deep.ppm
+expectcolors 8
+
+echo === drive off the edge: must explode and restart ===
+hold none
+run 30
+poke ship_x 12800
+hold up
+run 240
+print end_state
+print game_over
+print expl_ctr
+screenshot shots/crash.ppm
+
+run 200
+print game_over
+print vid_pos
+expectvdp display 1
+expectcolors 8
+screenshot shots/after_restart.ppm

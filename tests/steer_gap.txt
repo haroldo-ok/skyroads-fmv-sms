@@ -1,0 +1,16 @@
+symbols release/skyroads.noi
+# rows 20..30 have a hole in the centre lane; steer into a solid lane
+run 30
+hold up
+run 200
+hold up+left
+run 200
+print ship_x
+print end_state
+print vid_pos
+hold up
+run 400
+print vid_pos
+print end_state
+print game_over
+screenshot shots/gap.ppm

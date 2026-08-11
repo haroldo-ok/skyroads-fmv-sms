@@ -1,0 +1,16 @@
+symbols release/skyroads.noi
+run 30
+hold up
+run 250
+print ship_z
+print vid_pos
+hold up+1
+run 60
+print ship_y
+print jumping
+hold up
+run 120
+print ship_y
+print end_state
+print vid_pos
+screenshot shots/jumped.ppm

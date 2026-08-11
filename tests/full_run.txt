@@ -1,0 +1,20 @@
+symbols release/skyroads.noi
+echo === run the whole of level 1 at full throttle ===
+run 30
+hold up
+run 900
+print vid_pos
+print ship_z
+run 900
+print vid_pos
+print fuel_lvl
+print oxy_lvl
+print end_state
+print game_over
+screenshot shots/late.ppm
+run 900
+print vid_pos
+print game_over
+print end_state
+screenshot shots/end.ppm
+expectvdp display 1
