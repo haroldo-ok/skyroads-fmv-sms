@@ -14,6 +14,8 @@
  */
 #include "SMSlib.h"
 #include "video_data.h"
+#include "sfx.h"
+#include "menu.h"
 
 /* ------------------------------------------------------------------ */
 /* fixed-point helpers                                                 */
@@ -51,12 +53,29 @@ u16 vid_pos;           /* current video position = z / 0x2000 */
 u16 shown_pos;         /* position currently uploaded to VRAM */
 u16 game_over;         /* 0 = playing */
 u16 frame_ctr;
+u16 cur_level;         /* 0-based level index */
+u16 lv_rows;           /* rows in the current level */
+u16 lv_gravity;
+u16 lv_frames;         /* rows * 8 */
+s16 fuel_q, oxy_q;     /* per-level drain rates */
+u16 levels_done;
+u16 loading;
+u16 in_menu;           /* 1 while the title / level-select screens run */
+           /* 1 while a level is being paged in (display off).
+                        * Set to 1 at the top of main() -- an initialiser here
+                        * would be zeroed again by crt0 before main runs. */
 
 static s16 in_steer, in_accel, in_jump;
 static u8  tick_acc;
 volatile u8 frames_elapsed;   /* incremented by the VBlank interrupt */
 static u8  expl_shown;   /* explosion frame currently in the sprite slots */
 u16 restart_ctr;
+
+/* The current level's collision grid, copied out of ROM into RAM at level
+ * start. MAXROWS*7 u16 = 237*7*2 = 3318 B, which fits the ~7.7 KB free. It
+ * has to be in RAM because the physics probes it dozens of times per tick
+ * while the video decoder is paging other banks into the same window. */
+u16 road_cells[MAXROWS * 7];
 
 /* block-top heights, ds:0xde */
 static const u16 blocktop[6] = { 0x2800, 0x3200, 0x3200, 0x3200, 0x3c00, 0x3c00 };
@@ -83,7 +102,7 @@ static u16 tile_at_row(u16 row, u16 x)
 {
     u16 col = (u16)((x >> 7) - 0x5f);
     if (col >= 0x142) return 0;
-    if (row >= ROAD_ROWS) return 0;
+    if (row >= lv_rows) return 0;
     if (row != cached_row) {
         cached_row = row;
         cached_base = road_cells + (row + row + row + row + row + row + row);
@@ -177,7 +196,7 @@ static void swept_move(u32 nz, u16 nx, u16 ny)
      * cost ~36 is_solid probes a tick) are provably unnecessary. */
     {
         u16 r0 = (u16)(ship_z >> 16), r1 = (u16)(nz >> 16);
-        if (r0 < ROAD_ROWS && r1 < ROAD_ROWS && (u16)(r1 - r0) <= 1 &&
+        if (r0 < lv_rows && r1 < lv_rows && (u16)(r1 - r0) <= 1 &&
             ny >= 0x2800 && ship_y >= 0x2800 &&
             ny <= 0x4000 && ship_y <= 0x4000) {
             u16 xl = (nx < ship_x ? nx : ship_x);
@@ -316,7 +335,7 @@ static void physics_tick(void)
     }
 
     /* finish: inside the end tunnel past the last row */
-    if (ship_z >= ((((u32)(ROAD_ROWS - 1)) << 16) + 0x8000UL) &&
+    if (ship_z >= ((((u32)(lv_rows - 1)) << 16) + 0x8000UL) &&
         in_tunnel(ship_z, ship_x, ship_y) && end_state == 0) {
         ship_y = 0;
         fly_ticks = 0x48;
@@ -327,11 +346,29 @@ static void physics_tick(void)
         if (side_push != 0 && edge_dist < 2) {
             ship_yvel = 0;
         } else {
-            s16 thresh = (s16)((0x104L * ROAD_GRAVITY) / 8);
-            if ((ship_yvel <= -thresh || ship_yvel >= thresh) && expl_ctr == 0)
-                ship_yvel = (s16)(-((s32)ship_yvel * 5) / 10);
-            else
+            s16 thresh = (s16)((0x104L * (s32)lv_gravity) / 8);
+            if ((ship_yvel <= -thresh || ship_yvel >= thresh) && expl_ctr == 0) {
+                /* Landing bounce: reverse the impact speed, keep half.
+                 *
+                 * The reference writes this as -(yvel * 5) / 10. DO NOT port
+                 * that literally: as -((s32)ship_yvel * 5) / 10 SDCC 4.5.0
+                 * emits __mulsint2slong + __divslong and returns a wrong,
+                 * bit-15-set result for negative operands (measured live in
+                 * the engine: input -461 produced 32999 instead of 230). The
+                 * ship then "bounced" upward by a huge amount, y wrapped past
+                 * 0x7fff, the wrap guard snapped it to 0, and the y < 0x2800
+                 * test killed the player -- the reported "bounces once, then
+                 * falls through the floor and dies", which happened on every
+                 * landing on 11 of the 12 roads.
+                 *
+                 * -(x*5)/10 is identically -(x/2) for every s16 x (verified
+                 * by exhaustive check over the full range), because C
+                 * truncates toward zero. Plain 16-bit halving needs no
+                 * helper call, so it is both correct and faster. */
+                ship_yvel = (s16)(-(ship_yvel / 2));
+            } else {
                 ship_yvel = 0;
+            }
         }
     }
 
@@ -348,7 +385,7 @@ static void physics_tick(void)
                 ship_xvel = (s16)(in_steer * 0x1d);
             }
         }
-        if (!jumping && !over_hole && in_jump && ROAD_GRAVITY < 0x14) {
+        if (!jumping && !over_hole && in_jump && lv_gravity < 0x14) {
             ship_yvel = 0x480;
             jumping = 1;
             jump_start_y = ship_y;
@@ -411,16 +448,12 @@ static void physics_tick(void)
         jumping = 0;
         on_ground = 1;
         edge_dist = 0x7fff;
-        /* Cheap pre-test: the scan below walks 14 steps of 0x80 to each side
-         * (28 is_solid calls per landing). If the cells 14 steps out on BOTH
-         * sides are solid ground at this height, no edge is within range and
-         * the scan can only return "no edge, balance 0" -- skip it. */
-        if (is_solid(ship_z, (u16)(ship_x + 0x0e * 0x80), (u16)(ship_y - 1)) &&
-            is_solid(ship_z, (u16)(ship_x - 0x0e * 0x80), (u16)(ship_y - 1))) {
-            /* both extremes solid: the original scan would have found an edge
-             * only if a hole sat strictly between, which cannot happen on the
-             * uniform road deck -- fall through with balance 0 */
-        } else {
+        /* NOTE: an earlier "both extremes solid => balance 0" pre-test lived
+         * here to save the 28 is_solid calls. It is WRONG: a hole can sit
+         * strictly between the ship and the 14th step (narrow gaps, block
+         * edges and tunnel mouths all do this). tools/fuzz_move.c catches it
+         * on level 24. Always run the real scan. */
+        {
         for (i = 1; i <= 0x0e; i++) {
             if (!is_solid(ship_z, (u16)(ship_x + i * 0x80), (u16)(ship_y - 1))) {
                 balance++; edge_dist = (s16)i; break;
@@ -439,10 +472,10 @@ static void physics_tick(void)
 
     /* fuel / oxygen and death checks */
     if (end_state == 0) {
-        oxy_lvl = (s16)(oxy_lvl - OXY_DRAIN);
+        oxy_lvl = (s16)(oxy_lvl - oxy_q);
         if (oxy_lvl < 0) oxy_lvl = 0;
         fuel_lvl = (s16)(fuel_lvl -
-                   (s16)(((u32)FUEL_Q * (u32)ship_speed) >> 16));
+                   (s16)(((u32)fuel_q * (u32)ship_speed) >> 16));
         if (fuel_lvl < 0) fuel_lvl = 0;
         if (ship_y < 0x2800) end_state = 3;
         if (fuel_lvl == 0) end_state = 4;
@@ -462,23 +495,69 @@ static void physics_tick(void)
  * to page the frame bank back in between tiles -- it switches banks only
  * when the tile's own bank changes, roughly once per delta instead of twice
  * per tile. */
-static u8 dbuf[192];
+/* Deltas are small and self-terminating, and playback is strictly forward
+ * (speed is never negative), so we do NOT need a per-position offset table
+ * or snapshot stream any more -- just a running cursor. Dropping them saved
+ * ~41 KB per level of snapshots plus ~100 KB of index tables across the 30
+ * levels, which is a large part of what made 30 levels fit at all.
+ *
+ * A delta never straddles a bank: the packer leaves at least MAXDELTA bytes
+ * of slack at the end of each bank, and the reader applies the same rule. */
+/* Tiles we are willing to push per displayed frame. 160 = the encoder's
+ * BURST cap, i.e. one burst position may be applied whole; beyond that the
+ * remainder waits for the next frame rather than overrunning VBlank. */
+#define VRAM_BUDGET 160
 
-static void apply_delta(u16 pos)
+static u8 dbuf[MAXPRIME];
+static u8 vid_bank;              /* bank holding the next delta */
+static u16 vid_ptr;              /* pointer into the 0x8000 window */
+
+static void video_seek_start(u16 level)
+{
+    vid_bank = start_bank[level];
+    vid_ptr  = start_ofs[level];
+}
+
+/* Read the next delta into RAM and advance the cursor. Staging in RAM lets
+ * the decode loop page tile banks freely without losing its place. */
+/* Returns the number of tiles uploaded, so the caller can spend a per-frame
+ * VRAM budget rather than a per-delta one. A "burst" position (a hill crest
+ * or tunnel mouth) can carry 160 tiles where a typical one carries ~40, and
+ * blindly applying four of those in one frame would write ~20 KB with the
+ * display on. */
+static u16 apply_next(void)
 {
     const u8 *p;
     u16 cell = 0;
     u8 cur_bank = 0xff;
-    u8 n, i;
+    u8 n;
+    u16 i, len, lim;
+    u16 nup = 0;
 
-    SMS_mapROMBank(frame_bank[pos]);
-    {   /* copy the delta out of the paged window */
-        const u8 *src = (const u8 *)frame_ofs[pos];
-        u16 len = (u16)(frame_ofs[pos + 1] - frame_ofs[pos]);
-        if (pos + 1 >= VID_FRAMES || frame_bank[pos + 1] != frame_bank[pos] ||
-            len > sizeof dbuf)
-            len = sizeof dbuf;
+    /* the first PRIME positions of a level are large priming deltas applied
+     * with the display off; the packer reserves matching slack */
+    lim = (shown_pos < PRIME) ? (u16)(MAXPRIME + 3) : (u16)(MAXDELTA + 3);
+    if ((u16)(0xC000u - vid_ptr) < lim) {             /* bank slack rule */
+        vid_bank++;
+        vid_ptr = 0x8000;
+    }
+    SMS_mapROMBank(vid_bank);
+    {
+        /* LENGTH PREFIX: one byte, or 0 escaping to a 16-bit length for the
+         * big priming frames. Without it the decoder had to walk the run
+         * headers in the paged window just to size the copy -- reading every
+         * delta twice, which cost far more than the old offset table saved. */
+        const u8 *src = (const u8 *)vid_ptr;
+        len = *src++;
+        if (len == 0) {
+            len = (u16)src[0] | ((u16)src[1] << 8);
+            src += 2;
+            vid_ptr = (u16)(vid_ptr + 3);
+        } else {
+            vid_ptr = (u16)(vid_ptr + 1);
+        }
         for (i = 0; i < len; i++) dbuf[i] = src[i];
+        vid_ptr = (u16)(vid_ptr + len);
     }
     p = dbuf;
     for (;;) {
@@ -489,45 +568,41 @@ static void apply_delta(u16 pos)
         cell += skip;
         for (n = count; n; n--) {
             u16 tid = (u16)p[0] | ((u16)p[1] << 8);
-            u8 tbank = (u8)(DATA_BANK0 + (tid >> 9));
+            u8 tbank = (u8)(TILE_BANK0 + (tid >> 9));
             p += 2;
             if (tbank != cur_bank) { cur_bank = tbank; SMS_mapROMBank(tbank); }
-            SMS_loadTiles((const u8 *)(0x8000 + ((tid & 511) << 5)),
-                          CELL_TILE0 + cell, 32);
+            /* With the display off (level load) there is no VRAM contention,
+             * so skip SMSlib's safe wait-states -- that is the difference
+             * between a level load taking ~7 seconds and well under one. */
+            /* Exactly one tile, always 32 bytes: the fixed-size unrolled
+             * copy beats the generic length-driven memcpy. All uploads run
+             * either with the display off (level load) or immediately after
+             * waitForVBlank, so the no-wait-state variant is safe. */
+            UNSAFE_SMS_load1Tile((const u8 *)(0x8000 + ((tid & 511) << 5)),
+                                 CELL_TILE0 + cell);
             cell++;
+            nup++;
         }
     }
+    shown_pos++;
+    return nup;
 }
 
-/* Paint the complete picture for a snapshot position (display must be off:
- * this writes all 384 tiles, far more than a VBlank allows). */
-static void apply_snapshot(u16 snap)
+/* Load a level's collision grid from ROM into RAM. */
+static void load_grid(u16 level)
 {
-    u8 bank = snap_bank[snap];
-    const u8 *p = (const u8 *)snap_ofs[snap];
-    u16 cell;
-    for (cell = 0; cell < VID_CELLS; cell++) {
-        u16 tid;
-        u8 tbank;
-        const u8 *src;
-        SMS_mapROMBank(bank);
-        tid = (u16)p[cell * 2] | ((u16)p[cell * 2 + 1] << 8);
-        tbank = (u8)(DATA_BANK0 + (tid >> 9));
-        src = (const u8 *)(0x8000 + ((tid & 511) << 5));
-        SMS_mapROMBank(tbank);
-        SMS_loadTiles(src, CELL_TILE0 + cell, 32);
-    }
-}
-
-/* Jump anywhere: paint the nearest snapshot at or before pos, then replay
- * the deltas up to pos. Only used with the display off. */
-static void seek_to(u16 pos)
-{
-    u16 snap = (u16)(pos / SNAPIVL);
-    u16 p = (u16)(snap * SNAPIVL);
-    apply_snapshot(snap);
-    while (p < pos) apply_delta(++p);
-    shown_pos = pos;
+    u16 i, nc;
+    const u8 *p;
+    lv_rows   = level_rows[level];
+    lv_gravity= level_gravity[level];
+    lv_frames = (u16)(lv_rows * 8);
+    fuel_q    = (s16)(0x7530U / level_word2[level]);
+    oxy_q     = (s16)(0x7530U / (0x24U * level_word3[level]));
+    nc = (u16)(lv_rows * 7);
+    SMS_mapROMBank(grid_bank[level]);
+    p = (const u8 *)grid_ofs[level];
+    for (i = 0; i < nc; i++)
+        road_cells[i] = (u16)p[i*2] | ((u16)p[i*2+1] << 8);
 }
 
 /* ------------------------------------------------------------------ */
@@ -540,11 +615,19 @@ static void build_tilemap(void)
     for (y = 0; y < 24; y++) {
         SMS_setNextTileatXY(0, y);
         if (y >= WIN_TILE_Y && y < WIN_TILE_Y + VID_TH) {
-            for (x = 0; x < VID_TW; x++)
-                SMS_setTile(tile++);        /* road: one slot per cell */
+            for (x = 0; x < VID_TW; x++) {
+                /* The encoder mirrors cells in the left half of the screen
+                 * so they can share dictionary entries with their right-hand
+                 * twins; the hardware H-flip bit undoes it here, once, for
+                 * free. Worth ~20% of the tile dictionary. */
+                if (x < VID_TW / 2)
+                    SMS_setTile(tile++ | TILE_FLIPPED_X);
+                else
+                    SMS_setTile(tile++);
+            }
         } else {
             for (x = 0; x < 32; x++)
-                SMS_setTile(BLANK_TILE);    /* letterbox */
+                SMS_setTile(0);         /* letterbox: tile 0 is blank */
         }
     }
 }
@@ -570,37 +653,76 @@ static void game_init(void)
     on_sticky = 0;
     fly_ticks = 0;
     game_over = 0;
-    grav_accel = (s16)(-((0x1680L * ROAD_GRAVITY) / 0x190));
+    restart_ctr = 0;
+    /* Negate AFTER the divide, not before -- see the landing-bounce comment
+     * in physics_tick(). lv_gravity is always positive so this shape happens
+     * to be safe today, but the miscompiled form is the same one, so keep
+     * both written defensively. */
+    grav_accel = (s16)(-(s16)((0x1680L * (s32)lv_gravity) / 0x190));
     vid_pos = (u16)(ship_z / 0x2000);
-    shown_pos = 0xffff;
+    shown_pos = 0;
+    cached_row = 0xffff;
+}
+
+/* Start (or restart) a level: grid, palette, video cursor, blank screen. */
+static void start_level(u16 level)
+{
+    loading = 1;
+    cur_level = level;
+    load_grid(level);
+    game_init();
+    SMS_displayOff();
+    /* The title / level-select screens draw their own tilemap over the road
+     * viewport, so rebuild the fixed cell->slot mapping every time a level
+     * starts rather than only once at boot. */
+    build_tilemap();
+    SMS_loadBGPalette(level_cram[level]);
+    /* Position 0 of every level is a full 384-cell keyframe, so there is no
+     * need to pre-clear VRAM -- the first delta overwrites all of it. */
+    video_seek_start(level);
+    shown_pos = 0;
+    while (shown_pos < vid_pos) apply_next();
+    SMS_loadTiles(ship_tiles, 0, SHIP_NTILT * SHIP_TILES * 32);
+    expl_shown = 0xff;
+    SMS_displayOn();
+    loading = 0;
 }
 
 static void on_vblank(void)
 {
     frames_elapsed++;
+    sfx_frame();
 }
 
 void main(void)
 {
-    SMS_init();
-    SMS_setFrameInterruptHandler(on_vblank);
-    SMS_displayOff();
-    SMS_useFirstHalfTilesforSprites(1);
-    SMS_setSpriteMode(SPRITEMODE_NORMAL);
+    u8 eng_on = 0;
 
-    SMS_loadBGPalette(bg_palette);
+    loading = 1;
+    SMS_init();
+    SMS_setSpriteMode(SPRITEMODE_NORMAL);
+    SMS_useFirstHalfTilesforSprites(1);
+    SMS_displayOff();
+
     SMS_loadSpritePalette(sprite_palette);
     SMS_loadTiles(ship_tiles, 0, SHIP_NTILT * SHIP_TILES * 32);
-    SMS_loadTiles(blank_tile, BLANK_TILE, 32);
+    SMS_loadTiles(blank_tile, 0, 32);      /* tile 0 = letterbox/background */
     SMS_setBackdropColor(0);
-
     build_tilemap();
-    game_init();
 
-    expl_shown = 0xff;
-    seek_to(vid_pos);
+    sfx_init();
+    SMS_setFrameInterruptHandler(on_vblank);
 
-    SMS_displayOn();
+    /* Title screen -> level select. menu_run() borrows the pattern range the
+     * road video uses; start_level() reloads it, so it must run after the
+     * menu returns. */
+    in_menu = 1;
+    cur_level = menu_run();
+    if (cur_level >= NLEVELS) cur_level = 0;
+    in_menu = 0;
+    sfx_init();
+
+    start_level(cur_level);
 
     for (;;) {
         u16 keys = SMS_getKeysStatus();
@@ -613,44 +735,61 @@ void main(void)
                          ((keys & PORT_A_KEY_DOWN) ? 1 : 0));
         in_jump  = (keys & (PORT_A_KEY_1 | PORT_A_KEY_2)) ? 1 : 0;
 
-        /* The original runs at 36.0036 Hz. A loop iteration can take more
-         * than one 60 Hz frame (the exact physics is expensive on a Z80), so
-         * derive the tick count from the frames that ACTUALLY elapsed rather
-         * than assuming one per iteration -- otherwise the game runs slow.
-         * 3 ticks per 5 frames == 36/60. */
+        /* 36.0036 Hz physics on a 60 Hz display: 3 ticks per 5 frames,
+         * driven by the frames that actually elapsed. */
         {
             u8 elapsed = frames_elapsed;
             frames_elapsed = 0;
             if (elapsed == 0) elapsed = 1;
-            if (elapsed > 4) elapsed = 4;             /* cap catch-up */
+            if (elapsed > 4) elapsed = 4;
             tick_acc = (u8)(tick_acc + 3 * elapsed);
             while (tick_acc >= 5) {
                 tick_acc -= 5;
                 if (!game_over) {
+                    u16 prev_state = (u16)end_state;
+                    s16 prev_fly = fly_ticks;
+                    s16 was_ground = on_ground;
                     physics_tick();
                     vid_pos = (u16)(ship_z / 0x2000);
-                    if (vid_pos >= VID_FRAMES) vid_pos = VID_FRAMES - 1;
+                    if (vid_pos >= lv_frames) vid_pos = lv_frames - 1;
+                    if (end_state != 0 && prev_state == 0)
+                        sfx_start((end_state == 1 || end_state == 2)
+                                  ? SFX_CRASH : SFX_FALL);
+                    if (fly_ticks == 0x48 && prev_fly == 0)
+                        sfx_start(SFX_FINISH);
+                    if (on_ground && !was_ground && ship_speed > 0x300)
+                        sfx_start(SFX_LAND);
+                    if (jumping == 1 && prev_state == 0 && ship_yvel > 0x400)
+                        sfx_start(SFX_JUMP);
                 }
             }
         }
         frame_ctr++;
 
-        if (game_over) {
-            if (++restart_ctr > 150) {
-                restart_ctr = 0;
-                game_init();
-                SMS_displayOff();
-                seek_to(vid_pos);
-                SMS_loadTiles(ship_tiles, 0, SHIP_NTILT * SHIP_TILES * 32);
-                expl_shown = 0xff;
-                SMS_displayOn();
-            }
-        } else {
-            restart_ctr = 0;
+        /* Engine hum: pitch follows speed while the ship is driving, and
+         * is cut the moment the run ends so a crash is not scored by a
+         * continuing drone. */
+        if (!game_over && end_state == 0 && ship_speed > 0x100) {
+            sfx_engine((u8)(ship_speed >> 9));
+            eng_on = 1;
+        } else if (eng_on) {
+            sfx_engine_off();
+            eng_on = 0;
         }
 
-        /* ship sprite: tilt from x, altitude from y */
-        /* render.c: sprite = expl_ctr/3, frames 0..13, then nothing */
+        if (game_over) {
+            if (++restart_ctr > 150) {
+                /* completed -> next level, otherwise retry this one */
+                if (game_over == 1) {
+                    levels_done++;
+                    cur_level = (u16)(cur_level + 1);
+                    if (cur_level >= NLEVELS) cur_level = 0;
+                }
+                start_level(cur_level);
+            }
+        }
+
+        /* ship / explosion sprite patterns */
         if (expl_ctr) {
             u8 ef = (u8)(expl_ctr / 3);
             if (ef != expl_shown && ef < NEXPL) {
@@ -663,13 +802,9 @@ void main(void)
             SMS_loadTiles(ship_tiles, 0, SHIP_NTILT * SHIP_TILES * 32);
         }
 
-        /* render.c: tilt = (p->x/0x80 - 95)/46 clamped 0..6 */
         tilt = (s16)((ship_x >> 7) - 95) / 46;
         if (tilt < 0) tilt = 0;
         if (tilt > 6) tilt = 6;
-        /* left = p->x/0x80 + sr_pan[tilt] - 0x6e, in source pixels;
-         * our window starts at source x = WIN_X. The original sprite is 29
-         * px wide and ours is centred in a 32 px box (+1 px pad). */
         sx = (s16)((ship_x >> 7) + pan_tab[tilt] - 0x6e) - WIN_X - 1;
         tilt = expl_ctr ? 0 : (s16)tilt_map[tilt];
         if (expl_ctr && expl_ctr / 3 >= NEXPL) tilt = -1;
@@ -677,10 +812,13 @@ void main(void)
         SMS_initSprites();
         {
             u8 r, c;
-            /* render.c: top = 0x9d - p->y/0x80, in viewport coords. Our
-             * window is viewport rows WIN_Y..WIN_Y+95, shifted down by
-             * WIN_TILE_Y*8 on screen. */
-            s16 sy = (s16)(0x9d - (s16)(ship_y >> 7)) - WIN_Y
+            /* 0x9d - alt is a FULL-SCREEN (320x200) row. The encoded window
+             * is cropped at full-screen row WIN_CROP_Y (= viewport base 32 +
+             * WIN_Y), so that is what must be subtracted before re-basing
+             * onto the SMS tile row the window is displayed at. Subtracting
+             * only WIN_Y drew the ship 32 px too low, so it sank into (and
+             * below) the deck on flat ground. */
+            s16 sy = (s16)(0x9d - (s16)(ship_y >> 7)) - WIN_CROP_Y
                      + WIN_TILE_Y * 8;
             if (tilt < 0) goto no_ship;
             for (r = 0; r < 3; r++) {
@@ -700,23 +838,35 @@ no_ship: ;
         SMS_waitForVBlank();
         SMS_copySpritestoSAT();
 
-        /* advance the video toward the physics position */
-        /* Advance the video toward the physics position. Each delta is
-         * bounded (lossy encoding keeps it ~11 tiles), and we apply at most
-         * two per frame so a burst never overruns VBlank. */
-        if (vid_pos < shown_pos) {
-            /* moved backwards (only on restart): repaint with display off */
-            SMS_displayOff();
-            seek_to(vid_pos);
-            SMS_displayOn();
-        } else if (shown_pos < vid_pos) {
-            apply_delta(++shown_pos);
-            if (shown_pos < vid_pos) apply_delta(++shown_pos);
+        /* Advance the video toward the physics position. Forward only; a
+         * restart rewinds by re-seeking in start_level(). */
+        /* Catch-up: at full throttle the physics advances the position
+         * faster than one delta per iteration, so a fixed 2-delta budget
+         * strands the picture behind the ship. Scale the budget to the
+         * backlog instead, and if we ever fall a long way behind (a very
+         * slow frame) blank the display, resync hard, and come back --
+         * that is bounded work rather than a permanent lag. */
+        {
+            u16 behind = (u16)(vid_pos - shown_pos);
+            if (behind > 24) {
+                SMS_displayOff();
+                while (shown_pos < vid_pos) apply_next();
+                SMS_displayOn();
+            } else {
+                /* Spend a TILE budget, not a delta budget. One burst
+                 * position fills it on its own; a run of ordinary ones
+                 * still lets the picture catch up several steps per
+                 * frame. */
+                u16 spent = 0;
+                u8 steps = (behind > 4) ? 4 : (u8)behind;
+                while (steps-- && spent < VRAM_BUDGET)
+                    spent += apply_next();
+            }
         }
     }
 }
 
 SMS_EMBED_SEGA_ROM_HEADER(9999, 0);
 SMS_EMBED_SDSC_HEADER_AUTO_DATE(0, 1, "haroldo-ok+Arena",
-                                "SkyRoads SMS (FMV)",
-                                "SkyRoads level 1 as a position-indexed video stream");
+                                "SkyRoads SMS (FMV, 12 levels)",
+                                "SkyRoads as position-indexed video, full backdrops, PSG effects");

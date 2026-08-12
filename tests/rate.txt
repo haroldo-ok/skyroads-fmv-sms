@@ -1,10 +1,18 @@
 symbols release/skyroads.noi
+
+# --- boot preamble -------------------------------------------------------
+# The ROM now starts on the title screen; dismiss it and pick level 1 so the
+# rest of the script sees the same state it always did.
+run 40
+tap 1
 run 30
-print frame_ctr
+tap 1
+run 4
+
+waituntil loading == 1 600
+waituntil loading == 0 900
 hold up
-run 300
-print frame_ctr
+run 630
 print vid_pos
-run 300
+print shown_pos
 print frame_ctr
-print vid_pos

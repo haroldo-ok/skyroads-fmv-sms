@@ -40,9 +40,12 @@ def main(code_path, data_path, out_path):
     rom[hdr + 0x0b] = (csum >> 8) & 0xff
     # size nibble: 0x0c=8K 0x0d=16K 0x0e=32K 0x0f=48K 0x00=64K 0x01=128K
     # 0x02=256K 0x03=512K 0x04=1M
+    # The header size nibble only officially goes up to 1 MB; 2 MB and 4 MB
+    # images reuse 0x04 (emulators and the real mapper ignore it -- paging is
+    # what actually selects banks). Keep 0x04 for anything >= 1 MB.
     nib = {0x2000: 0x0c, 0x4000: 0x0d, 0x8000: 0x0e, 0xC000: 0x0f,
            0x10000: 0x00, 0x20000: 0x01, 0x40000: 0x02, 0x80000: 0x03,
-           0x100000: 0x04}.get(size)
+           0x100000: 0x04, 0x200000: 0x04, 0x400000: 0x04}.get(size)
     if nib is None:
         sys.exit(f'odd ROM size {size}')
     rom[hdr + 0x0f] = (rom[hdr + 0x0f] & 0xf0) | nib

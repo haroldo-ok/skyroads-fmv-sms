@@ -1,0 +1,17 @@
+symbols release/skyroads.noi
+# boot preamble: the ROM starts on the title screen
+run 40
+tap 1
+run 30
+tap 1
+run 4
+waituntil loading == 0 900
+hold up
+run 10
+print ship_speed
+run 10
+print ship_speed
+run 10
+print ship_speed
+run 10
+print ship_speed

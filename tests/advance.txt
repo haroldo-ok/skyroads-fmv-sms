@@ -1,0 +1,32 @@
+symbols release/skyroads.noi
+
+# --- boot preamble -------------------------------------------------------
+# The ROM now starts on the title screen; dismiss it and pick level 1 so the
+# rest of the script sees the same state it always did.
+run 40
+tap 1
+run 30
+tap 1
+run 4
+
+run 60
+echo "--- force a completion of level 1 ---"
+poke game_over 1
+echo "--- wait for level 2 to be loaded (display comes back on) ---"
+waituntil cur_level > 0 900
+waituntil loading == 0 900
+run 30
+print cur_level
+print lv_rows
+print levels_done
+expectvdp display 1
+expectcolors 8
+screenshot shots/lv2.ppm
+echo "--- level 2 is playable ---"
+hold up
+run 300
+print vid_pos
+print shown_pos
+print cur_level
+screenshot shots/lv2run.ppm
+expectcolors 8

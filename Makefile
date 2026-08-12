@@ -7,16 +7,19 @@ PROG    ?= skyroads
 OUT     ?= release
 
 CC      := sdcc
-CFLAGS  := -mz80 -I$(DEVKIT)/include -Igen \
+CFLAGS  := -mz80 -I$(DEVKIT)/include -Igen -Isrc \
            --peep-file $(DEVKIT)/include/peep-rules.txt \
            --max-allocs-per-node 20000
 LDFLAGS := -mz80 --no-std-crt0 --data-loc 0xC000
 
-OBJS    := main.rel video_data.rel
+OBJS    := main.rel sfx.rel menu.rel \
+           video_data.rel menu_data.rel
 
 # Where the reverse-engineered SkyRoads core lives (used only to regenerate
 # the video from the original data files; not needed to build the ROM).
 SR      ?= ../skyroads-32x
+LEVEL   ?= 1
+LEVELS  ?= 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
 SRCORE  := $(SR)/src/core/assets.c $(SR)/src/core/render.c $(SR)/src/core/play.c \
            $(SR)/src/core/gfx.c $(SR)/src/core/lzs.c $(SR)/src/core/tables.c
 
@@ -24,7 +27,7 @@ all: $(OUT)/$(PROG).sms
 
 # --- regenerating the video (optional; gen/ is shipped pre-built) ---------
 # Needs the freeware data files: bash tools/fetch_gamedata.sh
-build/dump_road: tools/dump_road.c
+build/dump_road2: tools/dump_road2.c
 	@mkdir -p build
 	gcc -O2 -w -o $@ $< $(SRCORE)
 
@@ -32,21 +35,35 @@ build/ref_trace: tools/ref_trace.c
 	@mkdir -p build
 	gcc -O2 -w -o $@ $< $(SRCORE)
 
-data/road1.raw: build/dump_road
-	@mkdir -p data
-	./build/dump_road gamedata 1 data/road1.raw
-
 # NOTE: gen/ is shipped pre-built, so the ROM builds with no external deps.
 # `make video` regenerates it (needs $(SR) checked out + gamedata/ fetched).
-video:
-	$(MAKE) build/dump_road
-	$(MAKE) data/road1.raw
-	python3 tools/encode.py
+# Regenerate the whole 30-level video from the original game data.
+# Needs $(SR) checked out and gamedata/ fetched; takes ~5 minutes.
+# Regenerate the menu art.
+menu:
+	python3 tools/make_menu.py gamedata gen
 
-verify: data/road1.raw
-	python3 tools/verify_encode.py
+video: build/dump_road2
+	@mkdir -p lv
+	./build/dump_road2 gamedata 1 lv/l01.win >/dev/null
+	python3 tools/encode_all.py --keepbg $(LEVELS)
+	@rm -f lv/l01.win
 
-main.rel: src/main.c gen/video_data.h
+# Score the encoded stream for one level against the ideal render.
+verify: build/dump_road2
+	@mkdir -p lv shots
+	python3 tools/verify_all.py $(LEVEL)
+
+main.rel: src/main.c gen/video_data.h src/sfx.h src/menu.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+menu.rel: src/menu.c src/menu.h gen/menu_data.h gen/video_data.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+menu_data.rel: gen/menu_data.c gen/menu_data.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+sfx.rel: src/sfx.c src/sfx.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 video_data.rel: gen/video_data.c gen/video_data.h
@@ -79,4 +96,4 @@ playtest: $(OUT)/$(PROG).sms
 clean:
 	rm -f *.rel *.ihx *.sym *.lst *.map *.noi *.lk *.asm *.rst *_code.sms
 
-.PHONY: all clean playtest video verify
+.PHONY: all clean playtest video verify menu

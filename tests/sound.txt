@@ -1,0 +1,35 @@
+symbols release/skyroads.noi
+
+# --- boot preamble -------------------------------------------------------
+# The ROM starts on the title screen; dismiss it and pick level 1 so the rest
+# of the script sees the same state it always did.
+run 40
+tap 1
+run 30
+tap 1
+run 4
+
+echo "--- idle is silent: the ship is at rest, so no engine hum ---"
+run 120
+psgreset
+run 60
+psgwrites < 4
+echo "--- the engine hum comes up with speed ---"
+psgreset
+hold up
+run 90
+psgwrites > 20
+print ship_speed
+echo "--- jump chirp ---"
+psgreset
+hold up+1
+run 20
+psgwrites > 10
+print jumping
+echo "--- crash noise on death ---"
+psgreset
+hold up
+waituntil end_state > 0 2400
+run 30
+print end_state
+psgwrites > 10

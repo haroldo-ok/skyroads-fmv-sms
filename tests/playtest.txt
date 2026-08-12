@@ -1,8 +1,23 @@
-# SkyRoads SMS -- level 1 FMV port, full playtest
+# SkyRoads SMS -- FMV port, full playtest of level 1
 symbols release/skyroads.noi
 
-echo === boot ===
+# --- boot preamble -------------------------------------------------------
+# The ROM now starts on the title screen; dismiss it and pick level 1 so the
+# rest of the script sees the same state it always did.
+run 40
+tap 1
 run 30
+tap 1
+run 4
+
+
+echo === boot ===
+# The level is paged in with the display off. Wait for the load to BEGIN
+# (loading goes 1 as main() starts) and then to finish, rather than guessing
+# a frame count -- and never match the pre-boot zero.
+waituntil loading == 1 600
+waituntil loading == 0 900
+run 20
 expectvdp display 1
 expectcolors 8
 screenshot shots/boot.ppm
@@ -68,9 +83,17 @@ print game_over
 print expl_ctr
 screenshot shots/crash.ppm
 
-run 200
+# The retry is not instant: the engine holds the wreck on screen for 150
+# frames (restart_ctr) and only then re-seeks the stream, which itself takes
+# ~60 frames of display-off priming. A fixed `run 200` sampled the screen
+# mid-reload and saw a legitimately blank frame. Wait for the reload to
+# begin and then to finish, exactly like the boot preamble does.
+waituntil loading == 1 900
+waituntil loading == 0 1200
+run 20
 print game_over
 print vid_pos
+expect vid_pos == 24
 expectvdp display 1
 expectcolors 8
 screenshot shots/after_restart.ppm

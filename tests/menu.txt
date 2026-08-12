@@ -1,0 +1,50 @@
+# SkyRoads SMS -- title screen and level select.
+symbols release/skyroads.noi
+
+echo === title screen ===
+# main() sets in_menu before the first frame, so the title is up immediately.
+run 60
+expect in_menu == 1
+expectvdp display 1
+# the title art is a full 16-colour picture, not a blank screen
+expectcolors 8
+screenshot shots/title.ppm
+
+echo === the menus are silent (sound effects only, no score) ===
+psgreset
+run 120
+psgwrites < 4
+
+echo === button 1 opens the level select ===
+tap 1
+run 40
+expect in_menu == 1
+screenshot shots/select.ppm
+# the grid is text on black: far fewer colours than the title art
+expectcolors 2
+
+echo === the cursor moves ===
+tap down
+run 10
+tap right
+run 10
+screenshot shots/select_moved.ppm
+
+echo === button 1 starts the chosen level (row 1, col 1 = level 6) ===
+tap 1
+waituntil in_menu == 0 300
+waituntil loading == 0 1200
+run 40
+expect cur_level == 5
+expect lv_rows == 48
+# the road viewport is back: the menu overwrote the tilemap and start_level()
+# has to rebuild it, otherwise this is a field of stray tiles
+expectcolors 6
+screenshot shots/menu_game.ppm
+
+echo === and it plays ===
+expect ship_y == 10240
+hold up
+run 200
+expect end_state == 0
+expect in_menu == 0

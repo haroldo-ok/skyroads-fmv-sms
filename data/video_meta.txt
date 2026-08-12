@@ -1,4 +1,5 @@
-frames 440
-tiles 7308
-banks 19
-maxdelta 88
+levels 8
+tiles 52761
+banks 139
+rom_kb 2256
+maxrows 126

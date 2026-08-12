@@ -1,4 +1,4 @@
-# SkyRoads for the Sega Master System — FMV port (level 1)
+# SkyRoads for the Sega Master System — FMV port with full backdrops
 
 A port of Bluemoon Interactive's **SkyRoads** (DOS, 1993) to the Sega Master
 System, where the road is a **pre-rendered, position-indexed video stream**
@@ -7,7 +7,9 @@ rather than a runtime 3D renderer — but the game stays *playable*.
 * Source of the engine/formats: [haroldo-ok/skyroads-32x](https://github.com/haroldo-ok/skyroads-32x)
 * SMS toolchain/skill: [haroldo-ok/sega-master-system-skill-for-claude](https://github.com/haroldo-ok/sega-master-system-skill-for-claude)
 
-Output ROM: **`release/skyroads.sms`** (512 KB, Sega mapper).
+Output ROM: **`release/skyroads.sms`** — 4 MB, Sega mapper, **8 levels with
+their original painted backdrops**, a title screen, level select, and PSG
+sound effects.
 
 ---
 
@@ -24,8 +26,7 @@ int baserow      = pos >> 3;            /* which road row is nearest  */
 ```
 
 The ship is drawn *separately, on top*. So the road for a whole level is a
-finite set of pictures indexed by `pos` — 440 of them for level 1 — and those
-can be rendered offline on the host.
+finite set of pictures indexed by `pos`, and those can be rendered offline.
 
 That is what keeps this a **game and not a movie**: the SMS runs the real
 SkyRoads physics and *seeks* into the stream. Hold UP and the road rushes
@@ -41,156 +42,293 @@ Video position is an *output* of the simulation, never a clock.
 
 ---
 
-## Encoding the video
+## Fitting the levels into 4 MB
 
-`tools/dump_road.c` links the **real** reverse-engineered engine, suppresses
-the ship (`expl_ctr = 42` ⇒ sprite index ≥ 14 ⇒ nothing drawn) and dumps all
-440 road frames. `tools/encode.py` then turns them into SMS data.
+The first (512 KB, single-level) build cost **~290 KB per level**. Three
+changes closed the gap, measured end to end:
 
-Three structural facts make it fit:
+| Change | Why it works | Effect |
+| --- | --- | --- |
+| **Median-filter the backdrop** | The world backdrops are photographic VGA art that leans on ordered dithering. Quantised naively to 15 CRAM slots the dither becomes speckle, and every dither phase becomes a *different* 8×8 tile. A 3×3 median collapses it to the colour it was faking — applied to the backdrop only, never the flat-shaded road. | **24%** of the dictionary (58,869 → 44,513 tiles) |
+| **One global tile dictionary** | Road pixel values come from the constant `sr_quad[]` table, so they are already level-independent. Ranking each level's road colours to a canonical 1..15 makes identical geometry byte-identical across levels; only the 16-entry CRAM differs. | later levels reuse a large share of earlier tiles |
+| **Half-mirror folding** | The road is left/right symmetric. Cells in the left half are mirrored before dictionary lookup; the tilemap's per-cell H-flip bit undoes it in hardware, set once at boot. | **~20%** of the dictionary, free |
+| **Store only referenced tiles** | The old encoder shipped every unique tile in the level, but the lossy delta filter never uploads most of them. | **>50%** on its own |
 
-| Observation | Consequence |
+Plus: near-duplicate merging (tiles within 12 differing pixels share an entry),
+and **no snapshot stream** — playback is strictly forward, so a running
+(bank, offset) cursor replaces the old per-position offset tables and the
+41 KB/level of seek snapshots.
+
+**Result: 52,761 shared tiles (1649 KB) + deltas = 2256 KB for 8 levels.**
+
+### Backdrops, and why the level count dropped
+
+An earlier build discarded the static backdrop entirely and painted a flat
+sky. That was the single biggest space saving — the backdrop is 53% of the
+window and by far the most tile-hungry part — but it cost the game its sense
+of place, and it made the ship *look like it was sinking into the road*: with
+nothing behind the deck, the road wedge read as extending past and below the
+hull. (The physics and the sprite position were measured correct throughout;
+the illusion was entirely the missing sky.)
+
+The backdrops are back, and the level count went from 30 to **8** to pay for
+it. The binding limit is not the 4 MB cartridge but the **16-bit tile id** in
+the delta stream: at this fidelity 8 levels use 52,761 of the 65,535
+available ids.
+
+### The upload budget, and a bug worth describing
+
+Once the sky was real, far more cells differ from position to position, and
+getting the per-position upload budget wrong produced a failure that is easy
+to miss and unpleasant to look at.
+
+The decoder repaints at most `MAXUPD` cells per position. With the real
+backdrop **~44 cells change per position on average**. At `MAXUPD = 26` every
+single position therefore ran a deficit, and because the stream is
+forward-only a deferred cell stays wrong until the encoder happens to pick it
+again. The error *accumulates*: the picture drifts further from the truth the
+longer you drive, showing up as horizontal streaks and stale blocks.
+
+It hid because of how it was measured. The encoder's own per-position error —
+ideal frame versus the cells it chose to send — stayed near 2.7% and looked
+fine. The number that matters is the error of the state actually **on
+screen**, the running sum of everything never repainted, and that peaked at
+**12.4%**. Worse, positions `0..PRIME` are primed with the display off and are
+pixel-exact, so every level *started* perfect and only degraded once you moved
+— reported, accurately, as "only the first frame of each level renders
+correctly".
+
+The settings now are:
+
+* `MAXUPD` = **64** tiles per position, comfortably above the ~44 average, so
+  the steady state runs a surplus and stale cells get repaid instead of
+  accumulating.
+* `BURST` = **160** when more than `BURSTAT` = 120 cells are stale. Cresting a
+  hill or entering a tunnel changes 250–276 cells in one step; no affordable
+  steady cap covers that, and clamping those to `MAXUPD` left visible tearing
+  for 10–30 positions afterwards. Bursts fire on 0–9% of positions, so the
+  average VBlank cost barely moves. The decoder spends a matching **tile**
+  budget per frame (`VRAM_BUDGET`) rather than a delta budget, so one burst
+  can't overrun VBlank.
+* `PRIME` = **25** positions. The ship spawns at position 24, so
+  `start_level()` seeks 0..24 before the first visible frame. These deltas are
+  applied with the display off, so they cost load time, not VBlank.
+
+Measured over every position of all 8 levels: **0.108% mean, 3.80% worst
+peak**, with no position above 5%. `tools/check_staleness.py` asserts this and
+fails loudly (up to 46.9% on level 6) if the budget regresses.
+
+---
+
+## Layout and streaming
+
+A 256×96 window (32×12 = 384 cells) over the road; the rest is letterboxed.
+Every cell owns **one fixed VRAM tile slot**, so the tilemap is written once at
+boot and *never touched* — a frame update is pure tile-pixel traffic.
+
+```
+VRAM tiles   0.. 59   ship sprite patterns (5 tilts × 12), reused by the explosion
+                60    blank / letterbox
+            64..447   the 384 road cells, one private slot each
+```
+
+Stream format per position, decoded by `apply_next()`:
+
+```
+<len>                        1 byte, or 0 escaping to a 16-bit length
+  <skip> <count> <count × u16 tile_id LE>   ... repeated
+  <0> <0>                    end of frame
+```
+
+`skip == 255, count == 0` means "skip 254 and continue". Position 0 of each
+level is a full 384-cell keyframe, so a level load needs no VRAM pre-clear.
+
+The **length prefix matters**: without it the decoder had to walk the run
+headers in the paged ROM window just to size the copy, reading every delta
+twice. Adding one byte per position took the main loop from **103 to 232**
+iterations per 600 frames.
+
+---
+
+## Sound
+
+`src/sfx.c` drives the SN76489 directly (port `0x7F`) instead of running a
+tracker, because the video already owns most of VBlank. Each effect is a small
+state machine ticked once per frame from the VBlank handler.
+
+| Channel | Use |
 | --- | --- |
-| The road view uses only **27 distinct colours** (2 bits/channel); the top 16 cover **97.7 %** of pixels | one BG palette, no dithering needed |
-| `sr_render_frame()` memcpy's a static backdrop and paints polygons over it | only cells the road touches ever change |
-| Flat-shaded polygons ⇒ neighbouring frames share most 8×8 cells | a 6 805-tile dictionary covers the level |
+| 0 | engine hum — a continuous tone whose pitch follows ship speed |
+| 1 | jump / land chirps, level-complete arpeggio |
+| 3 | noise — crash and fall |
 
-**Layout.** A 256×96 window (32×12 = 384 cells) over the road; the rest of the
-screen is letterboxed. Every cell owns **one fixed VRAM tile slot**, so the
-tilemap is written once at startup and *never touched again* — a frame update
-carries only tile pixels, the cheapest possible work on a Z80.
-
-**VRAM budget** (448 slots is the hard limit):
-
-```
-   0.. 59   ship sprite patterns (5 lean frames × 12 tiles), also reused
-            for the 14 explosion frames, uploaded on demand
-      60    blank tile (letterbox)
-  64..447   384 road cells, one private slot each
-```
-Sprites are pointed at the first half of tile memory
-(`SMS_useFirstHalfTilesforSprites`) so they cannot collide with road tiles.
-
-**Two streams, because they have different jobs:**
-
-* **Deltas** (played every frame) — run-length list of `(skip, count, tile…)`
-  for the cells that changed since the previous position.
-* **Snapshots** (every 8 positions) — the full 384-cell state, used *only*
-  when seeking with the display off (boot, restart). Keeping these out of the
-  delta stream is what stops a 384-tile spike from ever landing mid-game.
-
-Two lossy controls keep every frame inside the VBlank window:
-
-* `THRESH = 8` — skip a cell whose new tile differs in ≤ 8 of 64 pixels.
-  Invisible at 2 bits/channel.
-* `MAXUPD = 22` — hard cap on tiles per position. Overflow is deferred to the
-  following positions, so the picture always converges.
-
-Result: **mean 15.8, max 22 tiles per position** (~50 bytes/frame), versus a
-VBlank budget of roughly 24 tile-writes. Verified by `tools/verify_encode.py`,
-which replays the encoded stream and compares against the ideal frames:
-
-```
-pixel error vs ideal: mean 1.67%  p95 5.94%  max 9.98%
-```
+The hum comes up with the throttle and is cut the instant a run ends, so a
+crash is not scored by a continuing drone. There is **no music**: the game
+ships with effects only.
 
 ---
 
-## Porting the physics
-
-`src/main.c` is a 1:1 port of `sr_play_tick()` (`fn_1f2c`) — swept collision
-with per-axis refinement, block/tunnel profiles, sticky/ice/boost/burning
-surfaces, jump, edge balance, fuel and oxygen. All 16-bit integer maths, no
-float, no division by non-powers-of-two in the hot path.
-
-Z80-specific changes that **preserve the exact results**:
-
-* `col_tab[]` / `t_tab[]` replace the `/0x2e` and `%0x2e` in `sr_tile_at()`
-  and `sr_solid()` (`t_tab` is biased by +128 so it stays an unsigned byte).
-* Row-base caching: `is_solid()` hits the same road row repeatedly, and
-  `row*7` is a real multiply on a Z80.
-* `tile_at_row()`/`is_solid_row()` take the **16-bit row**, not the 32-bit
-  `z` — passing 32-bit args on every probe was costing ~20 % of the frame.
-* The landing edge-scan (28 probes/landing) gets an early-out when the ground
-  14 steps out is solid on both sides.
-
-Verified tick-for-tick against the reference core (`tools/ref_trace.c`, which
-links the original engine): speed rises in exact 75/tick steps, `y` stays
-pinned at `0x2800` on the deck, and the ship falls into the row-20 gap in both.
-
-**Timing.** The original runs at 36.0036 Hz. A loop iteration can exceed one
-60 Hz frame, so physics is driven by frames that *actually* elapsed (counted
-in the VBlank interrupt) at 3 ticks per 5 frames — wall-clock speed stays
-right even when the renderer misses a frame.
-
----
-
-## Build & test
+## Building
 
 ```sh
-# toolchain (SDCC ≥ 4.2 + devkitSMS + smstest)
-bash ../sega-master-system-skill-for-claude/skills/sega-master-system-devkitsms/scripts/setup_toolchain.sh
-export PATH="$HOME/sdcc/bin:$HOME/.devkitsms/bin:$PATH"
-
-# regenerate the video from the freeware data files (gamedata/)
-gcc -O2 -o build/dump_road tools/dump_road.c ../skyroads-32x/src/core/*.c
-./build/dump_road gamedata 1 data/road1.raw
-python3 tools/encode.py
-
-make            # -> release/skyroads.sms
-make playtest   # headless emulator + assertions
+bash tools/fetch_gamedata.sh     # downloads the freeware SkyRoads data
+make                             # -> release/skyroads.sms  (gen/ is pre-built)
+make playtest                    # scripted emulator run, asserts on state
+make video                       # re-encode the levels (~3 min, needs $(SR))
+make menu                        # rebuild the title art + font
+make verify LEVEL=7              # score a level against the ideal render
+python3 tools/sweep_levels.py    # every level via the level-select screen
 ```
 
-`gamedata/` holds the **freeware** SkyRoads data files (`ROADS.LZS`,
-`TREKDAT.LZS`, `WORLD0.LZS`, `CARS.LZS`, …). They are Bluemoon's; the readme
-in the retail archive grants reverse-engineering and modification.
+`gen/` (the encoded video) ships pre-built, so the ROM builds with no external
+dependencies. `make video` needs the reference core checked out alongside this
+directory — override with `make video SR=/path/to/skyroads-32x`.
 
-## Controls
+## Screens and controls
 
-| Button | Action |
-| --- | --- |
-| D-pad Up / Down | Accelerate / brake |
-| D-pad Left / Right | Steer |
-| Button 1 or 2 | Jump |
+The ROM boots to a **title screen**, then a **level-select grid** of the 12
+roads. The grid sizes itself from `NLEVELS`, so re-encoding with a different
+level count needs no menu changes.
 
-Dying (wall, fall, burn, out of fuel/oxygen) replays the explosion and
-restarts level 1 after ~2.5 s.
+| Screen | Input | Action |
+| --- | --- | --- |
+| Title | Button 1 / 2 | go to level select |
+| Select | D-pad | move the cursor |
+| Select | Button 1 | start the highlighted level |
+| Select | Button 2 | back to the title |
+| In game | UP / DOWN | accelerate / brake |
+| In game | LEFT / RIGHT | steer |
+| In game | Button 1 / 2 | jump |
 
-## Status
+Dying retries the level; finishing advances to the next one.
 
-Done: level 1 road video, exact physics, ship with 5 lean frames, explosion,
-crash/fall/finish detection, restart.
+Both menus reuse the road's pattern range (64..447) — safe because
+`start_level()` reloads every tile *and rebuilds the tilemap* when a level
+begins. VRAM has no room above 447: patterns end at `0x3800`, where the
+tilemap starts.
 
-Not yet: dashboard HUD (fuel/oxygen/speed gauges), PSG music, the other 29
-levels, the menus. The encoder is level-agnostic — `dump_road <dir> <n>`
-already takes a level number; more levels are a ROM-size question
-(≈290 KB of tiles per level at this window size).
+---
+
+## Verification
+
+Everything below is asserted by scripts in `tests/`, run against the shipping
+4 MB ROM with the `smstest` harness.
+
+* `playtest.txt` — boot, throttle, steering, jump, crash, restart.
+* `advance.txt` — completing a level loads the next one, with its own row
+  count and palette.
+* `sound.txt` — idle is silent, the engine hum comes up with the throttle,
+  and the jump and crash effects fire (`psgreset` / `psgwrites` were added to
+  the harness for this).
+* `menu.txt` — the title screen renders, button 1 opens the grid, the cursor moves, and the chosen level starts *with its viewport
+  intact* (this is what catches the menu clobbering the tilemap).
+* `jump.txt` — a standstill jump rises to the reference apex (`0x3c4b`),
+  returns to the deck, and **settles through the whole post-landing bounce**
+  without dropping below it. The long settle window matters: see the
+  compiler note below.
+* `trace2.txt` — speeds come out `375, 750, 1125…`, exact multiples of the
+  reference's 75/tick ramp, so the **physics is still bit-accurate** to
+  `build/ref_trace`.
+* `tools/sweep_levels.py` drives **every level through the level-select
+  screen**: each loads with the correct row count from `ROADS.LZS`, renders
+  ≥6 distinct colours, moves the video forward, drives the PSG, and
+  **survives a jump and its full landing bounce**. 8/8.
+* `tools/fuzz_move.c` differentially tests the engine's collision fast paths
+  against the reference `sr_solid()` across all 30 roads — see below.
+* `tools/check_staleness.py` scores the **displayed** frame against the ideal
+  at every position of every level, and fails if any level averages worse
+  than 1% or peaks above 5%. This is the check that would have caught the
+  upload-budget bug described above; the encoder's own error metric did not.
+
+### A compiler bug worth knowing about
+
+The landing bounce is `-(yvel * 5) / 10` in the original. Ported literally as
+
+```c
+ship_yvel = (s16)(-((s32)ship_yvel * 5) / 10);   /* WRONG on SDCC 4.5.0 */
+```
+
+SDCC 4.5.0 negates the 32-bit product *before* calling `__divslong` and
+returns a wrong, bit-15-set result for negative operands: measured live in the
+engine, an input of `-461` produced **32999** instead of **230**. The ship
+"bounced" upward enormously, `ship_y` wrapped past `0x7fff`, the wrap guard
+snapped it to `0`, and the `y < 0x2800` test killed the player — so the ship
+**bounced once on landing and then fell through the floor**, on 11 of the 12
+roads, making most levels impossible to finish.
+
+It is written as plain 16-bit halving instead:
+
+```c
+ship_yvel = (s16)(-(ship_yvel / 2));
+```
+
+`-(x*5)/10` is identically `-(x/2)` for every `s16 x` (C truncates toward
+zero; verified exhaustively over the full range), so this is the same
+arithmetic with no helper call — correct *and* faster. `grav_accel` uses the
+same risky shape with an always-positive operand; it is written defensively
+too.
+
+The reason this survived earlier testing: the first bounce looks perfectly
+normal, and the death lands ~14 physics ticks *after* touchdown. A test that
+checked a dozen frames after landing saw a healthy ship. Both `jump.txt` and
+`sweep_levels.py` now run a long settle window on every road.
+
+`make verify LEVEL=n` replays the encoded stream against the ideal render:
+level 1 scores **10.8% mean pixel error** and writes a side-by-side PNG to
+`shots/`. The error is the lossy delta budget, not drift — it is steady-state,
+not growing.
+
+**Frame rate.** The main loop runs ~12 Hz at full throttle, but the *simulation*
+keeps the original's 36.0036 Hz tick (3 ticks per 5 frames, driven by frames
+actually elapsed), so the game runs at the correct speed and only the picture
+is coarse. Video catch-up is scaled to the backlog, so the road stays within
+~4 positions of the ship; a large stall blanks and resyncs.
+
+## Two collision bugs, and how they were found
+
+The reported symptom was *"the ship falls below the floor when jumping on a
+flat plane with no holes"*. It turned out to be two independent defects, and
+neither was in the jump code:
+
+**1. The ship sprite was drawn 32 pixels too low.** `0x9d - alt` in the
+reference renderer is a row in the **320×200 full screen**. The encoder crops
+its window at full-screen row 33 (`WIN_Y` in `tools/dump_road2.c`), but the
+constant handed to the engine was `WIN_Y = 1` — the offset *inside* the
+viewport. Subtracting the wrong one put the ship 32 px down, so it visibly
+sank into and through the deck while `ship_y` was provably correct the whole
+time. The fix adds `WIN_CROP_Y` to the generated header so the crop and the
+sprite placement can never drift apart again.
+
+**2. A collision optimisation was unsound.** The landing edge scan probes 14
+steps of `0x80` to each side. An optimisation skipped all 28 probes whenever
+both *extreme* probes were solid, arguing that no edge could then be in range.
+That is false — a hole can sit strictly between. `tools/fuzz_move.c` runs the
+reference physics over all 30 levels and re-checks the engine's fast-path
+predicates against a real swept `sr_solid()`; it found the pre-test firing
+2,845 times with **11 wrong answers** (level 24), and confirmed the *other*
+fast path (the "nothing to hit" early-out in `swept_move`) is correct in all
+11,962 cases it fires. The pre-test was removed; the harness stays, and still
+prints the historical mismatch to document why.
+
+```sh
+mkdir -p build
+gcc -O2 -w -o build/fuzz_move tools/fuzz_move.c ../skyroads-32x/src/core/*.c
+./build/fuzz_move gamedata 30 3000
+```
+
+## Known limitations
+
+* No dashboard HUD; fuel/oxygen are simulated and drain, but are not shown.
+* The picture updates at ~12 Hz under load; it is smooth at low speed.
+* No music — sound effects only.
+* 8 of the 30 roads. The backdrops are what cost the rest: the 16-bit tile id
+  runs out at ~10 levels for full-quality backdrops, and 8 leaves headroom.
+  The encoder still handles all 30 if you re-run it with the backdrop
+  dropped, or ~10 at a slightly lower upload budget.
+* Progress is not saved; the level select is the way back to a given road.
 
 ## Credits
 
-* **Bluemoon Interactive** — SkyRoads (1993). All game content is theirs.
-* Reverse-engineered engine & formats: `haroldo-ok/skyroads-32x`
-  (port by Ammaar Reshi and Claude).
-* devkitSMS (SMSlib/PSGlib) by **sverx**; `smstest` harness and SMS skill by
-  **Haroldo-OK**.
-
-## What's in the source archive
-
-`skyroads-sms-src.zip` (289 KB) is self-contained: unzip, run `make`, and you
-get a byte-identical `release/skyroads.sms` (md5 `364aa199…`, checksum `0x4e17`).
-
-Included: `src/`, `tools/`, `tests/`, `Makefile`, `gen/` (the pre-encoded video —
-`video_data.c` + `bank_data.bin`), the built ROM + `.noi` symbols, the small
-level-1 inputs (`data/*.grid`, `*.pal`, `*.cars`), screenshots and the demo GIF.
-
-Deliberately **excluded**, because they are large and fully regenerable:
-
-| Path | Size | How to get it back |
-|---|---|---|
-| `gamedata/` | ~1 MB | `bash tools/fetch_gamedata.sh` |
-| `data/road1.raw` | 27 MB | `make video` (renders all 440 frames) |
-| `data/q_*.npy` | 15 MB | quantiser caches, rebuilt by `tools/encode.py` |
-
-`gamedata/` is Bluemoon's freeware release; the archive doesn't redistribute it,
-matching upstream skyroads-32x's policy. Re-encoding also needs the reference
-core checked out next to this directory (override with `make video SR=/path/to/skyroads-32x`).
+SkyRoads © 1993 Bluemoon Interactive, released as freeware. Reverse
+engineering and the portable C core by **haroldo-ok** (`skyroads-32x`);
+devkitSMS/SMSlib by **sverx**. This port is not affiliated with Bluemoon.

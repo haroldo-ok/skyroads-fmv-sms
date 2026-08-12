@@ -1,16 +1,92 @@
+# SkyRoads SMS -- jump physics on flat ground.
+#
+# Regression for the reported "ship falls below the floor when jumping on a
+# flat plane". Two separate defects were behind it:
+#
+#   1. the ship SPRITE was drawn 32 px too low, because the engine subtracted
+#      WIN_Y (1, the offset inside the viewport) from a full-screen row
+#      instead of WIN_CROP_Y (33, the viewport's base). The ship visibly sank
+#      into the deck even though the physics was correct.
+#   2. a "both extremes solid => balance 0" pre-test skipped the landing edge
+#      scan; a hole strictly between the ship and the 14th probe made it
+#      report the wrong balance (tools/fuzz_move.c proves this on level 24).
+#
+# Level 1 rows 0..19 in the centre lane are all solid, so a standstill jump
+# there must never dip below the deck (0x2800 = 10240).
 symbols release/skyroads.noi
+
+run 40
+tap 1
 run 30
+tap 1
+run 4
+waituntil loading == 1 600
+waituntil loading == 0 900
+run 20
+
+echo === at rest the ship sits exactly on the deck ===
+expect ship_y == 10240
+expect on_ground == 1
+
+echo === jump: rises, and comes back to the deck, never below ===
+# hold the button: physics runs at 36 Hz, so a 1-frame tap can fall between
+# two ticks and never be sampled
+hold 1
+run 8
+expect jumping == 1
+# Apex of a gravity-8 jump is 0x3c4b = 15435 at tick 11. Physics runs at
+# 3 ticks / 5 frames, so tick 11 is ~18 frames after the button -- assert
+# INSIDE the apex plateau (ticks 8..13 are all above 15000) rather than at
+# one exact frame, so the check does not depend on where the tick boundary
+# happens to fall. Verified bit-exact against build/ref_trace.
+run 8
+expect ship_y > 15000
+
+echo === lands back on the deck, still alive ===
+# release before the ship drifts into the hole that starts at grid row 20.
+# The landing has a small authentic bounce (10278 = 0x2826), so assert the
+# ship is ON the deck, i.e. never BELOW it -- that is what the bug report was.
+hold none
+# tick 20 is the touchdown (10278); tick 21 lands (10240) and the bounce
+# then lifts the ship to 10699. Settle past the whole bounce before
+# asserting, rather than sampling in the middle of it.
+run 40
+expect ship_y >= 10240
+expect ship_y < 11000
+expect end_state == 0
+expect game_over == 0
+
+echo === a second jump behaves identically ===
+hold 1
+run 8
+expect jumping == 1
+run 8
+expect ship_y > 15000
+hold none
+run 40
+expect ship_y == 10240
+expect end_state == 0
+expect game_over == 0
+
+echo === THE BOUNCE. Settle right through the post-landing bounce. ===
+# REGRESSION: the landing bounce was written -((s32)yvel * 5) / 10, which
+# SDCC 4.5.0 miscompiles for negative operands (-461 -> 32999 instead of
+# 230). The ship bounced upward enormously, ship_y wrapped past 0x7fff, the
+# wrap guard snapped it to 0 and the y < 0x2800 test killed the player. The
+# first bounce looked fine, so a short test missed it -- the death landed
+# ~14 ticks after touchdown. Run long enough to cover the WHOLE settle.
+run 120
+expect ship_y >= 10240
+expect ship_y < 11000
+expect end_state == 0
+expect game_over == 0
+
+echo === and a jump from a moving start also settles ===
 hold up
-run 250
-print ship_z
-print vid_pos
+run 40
 hold up+1
-run 60
-print ship_y
-print jumping
+run 10
 hold up
 run 120
-print ship_y
-print end_state
-print vid_pos
-screenshot shots/jumped.ppm
+expect end_state == 0
+expect game_over == 0
