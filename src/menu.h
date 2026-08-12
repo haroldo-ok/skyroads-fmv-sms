@@ -12,4 +12,9 @@
  * Returns the level the player chose (0-based). */
 unsigned int menu_run(void);
 
+/* Set whenever the display is blanked. The road-tile uploader in main.c
+ * consults it to choose between the raw and the beam-paced VRAM copy, so the
+ * menus have to keep it honest as well -- see the note in main.c. */
+extern unsigned char disp_off;
+
 #endif

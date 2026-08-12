@@ -503,19 +503,67 @@ static void physics_tick(void)
  *
  * A delta never straddles a bank: the packer leaves at least MAXDELTA bytes
  * of slack at the end of each bank, and the reader applies the same rule. */
-/* Tiles we are willing to push per displayed frame. 160 = the encoder's
- * BURST cap, i.e. one burst position may be applied whole; beyond that the
- * remainder waits for the next frame rather than overrunning VBlank. */
-#define VRAM_BUDGET 160
+/* Display state, tracked so the tile uploader knows whether the beam is
+ * live. apply_next() picks the raw (fast) or paced (safe) VRAM copy from
+ * this. Route every display toggle through these wrappers -- a stale flag
+ * here means silent tile corruption, so do not call SMS_displayOn/Off
+ * directly in engine code. */
+u8 disp_off = 1;                 /* the VDP starts with the screen blanked */
+
+static void display_off(void)
+{
+    disp_off = 1;
+    SMS_displayOff();
+}
+
+static void display_on(void)
+{
+    SMS_displayOn();
+    disp_off = 0;
+}
+
+/* Tiles pushed per displayed frame.
+ *
+ * The paced copy costs ~968 cycles per 32-byte tile and an NTSC frame is
+ * 59736 cycles, so the budget is a direct claim on frame time:
+ *
+ *     16 tiles -> 26%     24 tiles -> 39%
+ *     40 tiles -> 65%     64 tiles -> 104%   (!)
+ *
+ * 64 does not fit. It left nothing for physics, sprites, sound or the
+ * decode itself, so every iteration overran its frame -- measured: 80 of 80
+ * iterations took two or more hardware frames. The engine then ran at half
+ * rate, the physics catch-up advanced the ship further per iteration, that
+ * demanded still more tiles, and the spiral ended at `behind > 40`, which
+ * blanks the screen and hard-resyncs: a black flash followed by the picture
+ * reappearing somewhere further down the road.
+ *
+ * 20 tiles is ~32% of the frame, which leaves the rest of the engine room to
+ * finish inside its 16.7 ms. Combined with a resumable apply_next() the
+ * budget is now a genuine cap: a 160-tile burst is spread over several
+ * frames instead of stalling one. */
+#define VRAM_BUDGET 20
 
 static u8 dbuf[MAXPRIME];
 static u8 vid_bank;              /* bank holding the next delta */
 static u16 vid_ptr;              /* pointer into the 0x8000 window */
 
+/* RESUME STATE.
+ *
+ * A delta is applied in slices so a big one cannot monopolise the frame.
+ * `dpos` is the read cursor into dbuf (0 = no delta in progress) and `dcell`
+ * is the cell the next tile lands on; both persist across frames. A position
+ * only counts as shown -- shown_pos++ -- once its last tile is in VRAM, so a
+ * half-applied delta is never mistaken for a finished one. */
+static u16 dpos;                 /* cursor into dbuf, 0 = start a new delta */
+static u16 dcell;                /* next cell to write */
+
 static void video_seek_start(u16 level)
 {
     vid_bank = start_bank[level];
     vid_ptr  = start_ofs[level];
+    dpos = 0;                    /* abandon any half-applied delta */
+    dcell = 0;
 }
 
 /* Read the next delta into RAM and advance the cursor. Staging in RAM lets
@@ -525,65 +573,106 @@ static void video_seek_start(u16 level)
  * or tunnel mouth) can carry 160 tiles where a typical one carries ~40, and
  * blindly applying four of those in one frame would write ~20 KB with the
  * display on. */
-static u16 apply_next(void)
+/* Apply up to `budget` tiles of the current delta. Returns the number of
+ * tiles actually written. If the delta is not finished it stays pending and
+ * the next call resumes exactly where this one stopped; shown_pos only
+ * advances when the delta completes. A budget of 0 means "no limit", which
+ * is what the display-off paths (level load, hard resync) use. */
+static u16 apply_next(u16 budget)
 {
     const u8 *p;
-    u16 cell = 0;
     u8 cur_bank = 0xff;
-    u8 n;
     u16 i, len, lim;
     u16 nup = 0;
 
-    /* the first PRIME positions of a level are large priming deltas applied
-     * with the display off; the packer reserves matching slack */
-    lim = (shown_pos < PRIME) ? (u16)(MAXPRIME + 3) : (u16)(MAXDELTA + 3);
-    if ((u16)(0xC000u - vid_ptr) < lim) {             /* bank slack rule */
-        vid_bank++;
-        vid_ptr = 0x8000;
-    }
-    SMS_mapROMBank(vid_bank);
-    {
+    if (dpos == 0) {
+        /* the first PRIME positions of a level are large priming deltas
+         * applied with the display off; the packer reserves matching slack */
+        lim = (shown_pos < PRIME) ? (u16)(MAXPRIME + 3) : (u16)(MAXDELTA + 3);
+        if ((u16)(0xC000u - vid_ptr) < lim) {         /* bank slack rule */
+            vid_bank++;
+            vid_ptr = 0x8000;
+        }
+        SMS_mapROMBank(vid_bank);
+        {
         /* LENGTH PREFIX: one byte, or 0 escaping to a 16-bit length for the
          * big priming frames. Without it the decoder had to walk the run
          * headers in the paged window just to size the copy -- reading every
          * delta twice, which cost far more than the old offset table saved. */
-        const u8 *src = (const u8 *)vid_ptr;
-        len = *src++;
-        if (len == 0) {
-            len = (u16)src[0] | ((u16)src[1] << 8);
-            src += 2;
-            vid_ptr = (u16)(vid_ptr + 3);
-        } else {
-            vid_ptr = (u16)(vid_ptr + 1);
+            const u8 *src = (const u8 *)vid_ptr;
+            len = *src++;
+            if (len == 0) {
+                len = (u16)src[0] | ((u16)src[1] << 8);
+                src += 2;
+                vid_ptr = (u16)(vid_ptr + 3);
+            } else {
+                vid_ptr = (u16)(vid_ptr + 1);
+            }
+            for (i = 0; i < len; i++) dbuf[i] = src[i];
+            vid_ptr = (u16)(vid_ptr + len);
         }
-        for (i = 0; i < len; i++) dbuf[i] = src[i];
-        vid_ptr = (u16)(vid_ptr + len);
+        dcell = 0;
     }
-    p = dbuf;
+    p = dbuf + dpos;
     for (;;) {
-        u8 skip = *p++;
-        u8 count = *p++;
-        if (skip == 255 && count == 0) { cell += 254; continue; }
+        u8 skip, count;
+        if (budget && nup >= budget) {                /* out of time */
+            dpos = (u16)(p - dbuf);
+            return nup;
+        }
+        skip = *p++;
+        count = *p++;
+        if (skip == 255 && count == 0) { dcell += 254; continue; }
         if (skip == 0 && count == 0) break;
-        cell += skip;
-        for (n = count; n; n--) {
+        dcell += skip;
+        while (count) {
             u16 tid = (u16)p[0] | ((u16)p[1] << 8);
             u8 tbank = (u8)(TILE_BANK0 + (tid >> 9));
             p += 2;
             if (tbank != cur_bank) { cur_bank = tbank; SMS_mapROMBank(tbank); }
-            /* With the display off (level load) there is no VRAM contention,
-             * so skip SMSlib's safe wait-states -- that is the difference
-             * between a level load taking ~7 seconds and well under one. */
-            /* Exactly one tile, always 32 bytes: the fixed-size unrolled
-             * copy beats the generic length-driven memcpy. All uploads run
-             * either with the display off (level load) or immediately after
-             * waitForVBlank, so the no-wait-state variant is safe. */
-            UNSAFE_SMS_load1Tile((const u8 *)(0x8000 + ((tid & 511) << 5)),
-                                 CELL_TILE0 + cell);
-            cell++;
+            /* VDP ACCESS PACING -- do not "optimise" this back.
+             *
+             * UNSAFE_SMS_load1Tile is a bare outi loop: it pushes a byte
+             * every 16 cycles with no regard for whether the VDP is ready.
+             * That is fine with the display off, when the VDP is idle and
+             * the whole of VRAM is ours; it is NOT fine during active
+             * display, when the VDP is fetching pattern data and needs
+             * ~29 cycles between accepted writes. Bytes written too fast
+             * are silently DROPPED -- which shows up as corrupted tiles.
+             *
+             * Lenient emulators accept the writes anyway, so this looked
+             * clean for several builds. Emulicious models the VDP timing
+             * properly (as does real hardware) and shows the corruption.
+             *
+             * So: the fast path only when the display is off, and the
+             * paced SMSlib copy whenever the beam might be live. */
+            if (disp_off)
+                UNSAFE_SMS_load1Tile((const u8 *)(0x8000 + ((tid & 511) << 5)),
+                                     CELL_TILE0 + dcell);
+            else
+                SMS_loadTiles((const u8 *)(0x8000 + ((tid & 511) << 5)),
+                              CELL_TILE0 + dcell, 32);
+            dcell++;
             nup++;
+            count--;
+            if (budget && nup >= budget && count) {
+                /* Stop INSIDE a run. Rewrite a fresh 2-byte run header into
+                 * the two bytes immediately before the next tile id, so the
+                 * resumed pass reads "skip 0, count <remaining>" and carries
+                 * on from this exact tile. skip is 0 because dcell already
+                 * points at the cell this run continues from.
+                 *
+                 * Clobbering those two bytes is safe: they hold the tile id
+                 * just consumed, and dbuf is refilled from ROM whenever a new
+                 * delta starts, so the damage never outlives this delta. */
+                dpos = (u16)((p - 2) - dbuf);
+                dbuf[dpos] = 0;
+                dbuf[dpos + 1] = count;
+                return nup;
+            }
         }
     }
+    dpos = 0;                    /* delta complete */
     shown_pos++;
     return nup;
 }
@@ -671,7 +760,7 @@ static void start_level(u16 level)
     cur_level = level;
     load_grid(level);
     game_init();
-    SMS_displayOff();
+    display_off();
     /* The title / level-select screens draw their own tilemap over the road
      * viewport, so rebuild the fixed cell->slot mapping every time a level
      * starts rather than only once at boot. */
@@ -681,10 +770,10 @@ static void start_level(u16 level)
      * need to pre-clear VRAM -- the first delta overwrites all of it. */
     video_seek_start(level);
     shown_pos = 0;
-    while (shown_pos < vid_pos) apply_next();
+    while (shown_pos < vid_pos) apply_next(0);
     SMS_loadTiles(ship_tiles, 0, SHIP_NTILT * SHIP_TILES * 32);
     expl_shown = 0xff;
-    SMS_displayOn();
+    display_on();
     loading = 0;
 }
 
@@ -702,7 +791,7 @@ void main(void)
     SMS_init();
     SMS_setSpriteMode(SPRITEMODE_NORMAL);
     SMS_useFirstHalfTilesforSprites(1);
-    SMS_displayOff();
+    display_off();
 
     SMS_loadSpritePalette(sprite_palette);
     SMS_loadTiles(ship_tiles, 0, SHIP_NTILT * SHIP_TILES * 32);
@@ -836,6 +925,7 @@ no_ship: ;
         SMS_finalizeSprites();
 
         SMS_waitForVBlank();
+
         SMS_copySpritestoSAT();
 
         /* Advance the video toward the physics position. Forward only; a
@@ -847,21 +937,50 @@ no_ship: ;
          * slow frame) blank the display, resync hard, and come back --
          * that is bounded work rather than a permanent lag. */
         {
+            /* NO BLANK-AND-RESYNC HERE. There used to be one: if the
+             * picture fell more than N positions behind the ship, the
+             * engine blanked the display, applied every pending delta at
+             * once, and switched back on. That is what produced the black
+             * flash followed by the road reappearing further along.
+             *
+             * It existed to hide tearing while a big catch-up was pushed
+             * into VRAM at unsafe speed. With the paced copy there is
+             * nothing to hide: a partly-updated frame shows a few stale
+             * cells for a fraction of a second, which is far less
+             * noticeable than the screen going black. And blanking made
+             * the underlying problem worse, because a display-off catch-up
+             * takes an entire frame or more of its own.
+             *
+             * So the video simply advances as fast as the budget allows,
+             * every frame, forever. The backlog is self-limiting: the
+             * further behind it gets, the more consecutive deltas fit in
+             * one budget (they are small), so it converges instead of
+             * running away.
+             *
+             * apply_next() may stop part-way through a delta -- a burst
+             * position carries up to BURST tiles, more than one frame can
+             * afford -- and resumes on the next frame. */
             u16 behind = (u16)(vid_pos - shown_pos);
-            if (behind > 24) {
-                SMS_displayOff();
-                while (shown_pos < vid_pos) apply_next();
-                SMS_displayOn();
-            } else {
-                /* Spend a TILE budget, not a delta budget. One burst
-                 * position fills it on its own; a run of ordinary ones
-                 * still lets the picture catch up several steps per
-                 * frame. */
-                u16 spent = 0;
-                u8 steps = (behind > 4) ? 4 : (u8)behind;
-                while (steps-- && spent < VRAM_BUDGET)
-                    spent += apply_next();
-            }
+            u16 quota = VRAM_BUDGET;
+            u16 spent = 0;
+
+            /* Adaptive quota. A fixed budget cannot bound the backlog: the
+             * road demands roughly 44 tiles per position and positions
+             * arrive faster than a fixed quota can pay for them, so the lag
+             * grows without limit (measured 10 -> 42 -> 98 -> 216).
+             *
+             * Spend proportionally more of the frame the further behind the
+             * picture is. This trades refresh rate for synchronisation --
+             * the ship never drifts away from the road it is drawn on --
+             * and it is self-correcting: as the backlog clears, the quota
+             * falls back to the cheap steady-state value. */
+            if (behind > 2)  quota = VRAM_BUDGET * 2;
+            if (behind > 4)  quota = VRAM_BUDGET * 4;
+            if (behind > 8)  quota = VRAM_BUDGET * 8;
+            if (behind > 16) quota = VRAM_BUDGET * 16;
+
+            while (spent < quota && (dpos || shown_pos < vid_pos))
+                spent += apply_next((u16)(quota - spent));
         }
     }
 }

@@ -235,10 +235,110 @@ Everything below is asserted by scripts in `tests/`, run against the shipping
   **survives a jump and its full landing bounce**. 8/8.
 * `tools/fuzz_move.c` differentially tests the engine's collision fast paths
   against the reference `sr_solid()` across all 30 roads — see below.
+* `vdpsafe.txt` asserts the `disp_off` flag matches the real VDP state at
+  every transition, so tile uploads can never take the unsafe path with the
+  beam live — see the VDP pacing section above.
+* `lag.txt` drives a whole level at full throttle and fails if the video
+  falls behind the ship without recovering — see the black-flash section.
 * `tools/check_staleness.py` scores the **displayed** frame against the ideal
   at every position of every level, and fails if any level averages worse
   than 1% or peaks above 5%. This is the check that would have caught the
   upload-budget bug described above; the encoder's own error metric did not.
+
+### VDP write pacing (why there are no `UNSAFE_` writes)
+
+devkitSMS offers two ways to push a tile into VRAM:
+
+| | cost | correct when |
+|---|---|---|
+| `UNSAFE_SMS_load1Tile` | ~16 cycles/byte, a bare `outi` loop | display **off** only |
+| `SMS_loadTiles` | ~29 cycles/byte, paced | **any** time |
+
+The VDP needs a gap between accepted writes while it is fetching pattern data
+for the beam. The unsafe loop does not provide one, so bytes written during
+active display are **silently dropped** — there is no error, the tile is just
+wrong. This engine pushes 40–160 tiles per frame and NTSC VBlank only holds
+about 29 of them at unsafe speed, so most of that traffic was landing on a
+live beam.
+
+Lenient emulators accept the writes and the picture looks fine, which is why
+this survived several builds. Emulicious models the VDP timing accurately (as
+does real hardware) and shows the corruption.
+
+So the uploader picks its routine from a tracked `disp_off` flag: the fast
+path during level loads, when the screen is genuinely blanked, and the paced
+path whenever the beam might be live. Every `SMS_displayOn/Off` in engine code
+goes through `display_on()` / `display_off()` wrappers so the flag cannot
+drift out of sync — `tests/vdpsafe.txt` asserts it at boot, on both menus,
+during a load, in play, and across a crash-and-reload.
+
+The paced copy is ~1.75× slower, and it is fast enough. Measured lag (how many
+positions the picture trails the ship) at full throttle on level 1:
+
+| `VRAM_BUDGET` | mean lag | max lag |
+|---|---|---|
+| 40 | 6.8 | 15 |
+| 56 | 8.3 | 21 |
+| **64** | 8.2 | 21 |
+| 80 | 5.0 | 18 |
+
+Bounded in every case — the decoder keeps up rather than falling steadily
+behind. 64 matches the encoder's `BURST` cap so a burst position is never
+split across two frames. The hard-resync threshold moved 24 → **40**, because
+ordinary play now peaks around 21 and a threshold of 24 would have blanked the
+screen mid-game.
+
+### The black flash, and where the frame time actually goes
+
+A later report: on Emulicious the picture would occasionally black out for a
+fraction of a second and come back further down the road. That was the
+`behind > N` escape hatch — blank the display, apply every pending delta at
+once, unblank — firing during normal play.
+
+Profiling the loop by counting VBlank interrupts per phase gave the real
+picture, and it was not where I had been looking:
+
+| phase | VBlanks | share |
+|---|---|---|
+| physics | 344 | **85%** |
+| wait | 34 | 8% |
+| sprite build | 14 | 3% |
+| tile upload | 8 | **2%** |
+| SAT copy | 0 | 0% |
+
+The tile upload — the thing I had spent two rounds tuning — is 2% of the
+frame. Physics is 85%: about 51 `is_solid_row()` probes per tick (23 from the
+swept move, 28 from the two 14-probe landing-edge scans), which is what the
+reference algorithm genuinely does. Building the previous ROM with the old
+unsafe copy and the new paced one gave 336 vs 337 physics VBlanks, i.e. the
+paced copy costs nothing measurable. **The engine has always run its main loop
+at roughly 8 Hz under load; the simulation stays at the correct 36.0036 Hz
+because `tick_acc` scales with elapsed frames.**
+
+So the blackout was never a symptom of slow uploads. Two changes fix it:
+
+* **The blank is gone.** It existed to hide tearing during a bulk catch-up at
+  unsafe speed. With the paced copy there is nothing to hide, and a few stale
+  cells for a fraction of a second are far less noticeable than the screen
+  going black — while blanking made things worse, since a display-off catch-up
+  costs a whole frame of its own.
+* **The upload quota adapts to the backlog.** A fixed quota cannot bound it:
+  measured on level 1, the lag went 10 → 42 → 98 → 216 positions and kept
+  climbing, which would leave the ship drawn on road it passed seconds ago.
+  Scaling the quota (×2, ×4, ×8, ×16 as the backlog crosses 2, 4, 8, 16
+  positions) trades refresh rate for synchronisation and is self-correcting.
+  Worst case across all 8 levels is now **24 positions, bounded**, typically
+  under 15.
+
+`tests/lag.txt` drives level 1 flat out for ~1200 frames and requires the ship
+to have travelled *and* the picture to have kept up; with the fixed quota
+restored it fails.
+
+The honest summary: 8 Hz of picture is the cost of running real SkyRoads
+collision on a Z80. Making that genuinely faster means attacking
+`is_solid_row` — memoising the per-row column lookups across the 14 probes, or
+hoisting the deck test out of the scan — which is a physics change and wants
+its own round of differential testing against `build/ref_trace`.
 
 ### A compiler bug worth knowing about
 

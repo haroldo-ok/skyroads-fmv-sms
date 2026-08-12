@@ -1,0 +1,84 @@
+# SkyRoads SMS -- VDP write pacing.
+#
+# apply_next() uploads road tiles through one of two routines:
+#
+#   UNSAFE_SMS_load1Tile  a bare outi loop, one byte every 16 cycles. Correct
+#                         ONLY while the display is off, when the VDP is idle.
+#   SMS_loadTiles         paced so the VDP always has time to latch a byte
+#                         (~29 cycles), correct at any time, ~1.75x slower.
+#
+# Writing too fast during active display does not error -- the VDP silently
+# DROPS the bytes, which shows up as corrupted road tiles. Lenient emulators
+# accept the writes anyway, so this was invisible for several builds; accurate
+# emulators (Emulicious) and real hardware show the corruption.
+#
+# The choice is made by the `disp_off` flag, so the whole guarantee reduces to:
+# is that flag ever stale? If disp_off reads 1 while the screen is on, the
+# engine is about to blast VRAM during active display. If it reads 0 while a
+# level is loading, the load is needlessly slow but still correct.
+#
+# `disp_off` is a byte, so every read below uses `w1` -- a 16-bit read picks up
+# the neighbouring variable and reports 65280/65281.
+symbols release/skyroads.noi
+
+echo === boot: the VDP starts blanked ===
+# frame 4 is inside the initial blank; by ~frame 14 the title is already up,
+# so sample early rather than assuming boot is slow.
+run 4
+expect disp_off == 1 w1
+expectvdp display 0
+
+echo === title screen is visible, so writes must be paced ===
+run 20
+tap 1
+run 30
+expect disp_off == 0 w1
+expectvdp display 1
+
+echo === level select is visible too ===
+run 10
+expect disp_off == 0 w1
+expectvdp display 1
+
+echo === the level load blanks the screen and takes the fast path ===
+# NB: start_level() sets loading=1 several statements BEFORE it blanks the
+# display (it still has to read the grid and re-init the game). So waiting on
+# `loading == 1` alone can sample the gap in between, where the flag is
+# legitimately still 0. Wait for the blank itself.
+tap 1
+run 4
+waituntil disp_off == 1 600 w1
+expectvdp display 0
+
+echo === in play: flag clear, display on, tiles paced ===
+waituntil loading == 0 900
+run 20
+expect disp_off == 0 w1
+expectvdp display 1
+
+echo === and it stays clear while the stream is running hard ===
+hold up
+run 200
+expect disp_off == 0 w1
+expectvdp display 1
+run 300
+expect disp_off == 0 w1
+expectvdp display 1
+
+echo === a crash and its reload must return the flag to 0 ===
+hold none
+run 30
+poke ship_x 12800
+hold up
+run 240
+waituntil disp_off == 1 900 w1
+expectvdp display 0
+# ...and wait for the display to come BACK. Waiting on `loading == 0` here
+# raced: start_level() clears it a few statements after display_on(), but the
+# wait could also match the instant BEFORE the reload had set it, returning
+# after 0 frames while the screen was still blank.
+waituntil disp_off == 0 1200 w1
+run 20
+expect disp_off == 0 w1
+expectvdp display 1
+expectcolors 8

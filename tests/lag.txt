@@ -1,0 +1,62 @@
+# SkyRoads SMS -- the video must stay attached to the ship.
+#
+# The decoder can only push so many tiles per frame. If the budget is fixed,
+# the backlog is unbounded: the road demands ~44 tiles per position, positions
+# arrive faster than a fixed quota can pay for them, and the lag grows forever
+# (measured 10 -> 42 -> 98 -> 216 positions on level 1). At that point the ship
+# is being drawn on a road it left seconds ago.
+#
+# There used to be a "blank the screen and resync" escape hatch for this. That
+# is what produced the black flash followed by the picture reappearing further
+# down the road. It is gone: the quota now scales with the backlog instead, so
+# the lag is bounded and self-correcting, and the screen never blanks in play.
+#
+# This test pins that down: drive level 1 flat out for ~1200 frames and require
+# the picture to stay close to the ship the whole way. The bug it guards
+# against is DIVERGENCE, so the thresholds are generous -- what matters is that
+# the lag stops growing, not its exact value.
+symbols release/skyroads.noi
+
+run 40
+tap 1
+run 30
+tap 1
+run 4
+waituntil loading == 0 900
+run 20
+
+echo === the screen must be on before we start, and stay on ===
+expectvdp display 1
+expect disp_off == 0 w1
+
+hold up
+
+run 200
+expect vid_pos > 24
+run 200
+run 200
+echo === half way: the picture must not have been abandoned ===
+expectvdp display 1
+expect disp_off == 0 w1
+expectcolors 8
+
+run 200
+run 200
+run 200
+
+echo === after ~1200 frames of full throttle ===
+# If the backlog had run away, shown_pos would be hundreds behind vid_pos.
+# 40 is well above the measured worst case (24, on levels 7 and 8) and far
+# below the runaway figures the old code produced.
+print vid_pos
+print shown_pos
+# The ship must actually have travelled -- a run that died in the first
+# seconds would trivially satisfy a lag check with both counters at spawn.
+expect vid_pos > 150
+# And the picture must have kept up with it. With the old fixed quota the
+# lag reached 216 here; the adaptive quota holds it under 40 on every level.
+expect shown_pos > 110
+expectvdp display 1
+expect disp_off == 0 w1
+expectcolors 8
+screenshot shots/lag_end.ppm

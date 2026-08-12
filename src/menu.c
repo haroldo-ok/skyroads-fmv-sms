@@ -100,6 +100,7 @@ static void title_screen(void)
 {
     unsigned char blink = 0;
 
+    disp_off = 1;
     SMS_displayOff();
     load_menu_gfx();
     draw_title();
@@ -107,6 +108,7 @@ static void title_screen(void)
     SMS_finalizeSprites();
     SMS_copySpritestoSAT();
     SMS_displayOn();
+    disp_off = 0;
 
     wait_release();
 
@@ -143,6 +145,7 @@ static unsigned int select_screen(void)
     unsigned char c, r;
     unsigned int keys, prev = 0xffff;
 
+    disp_off = 1;
     SMS_displayOff();
     clear_screen(0);                           /* tile 0 is the blank tile */
     put_str(10, 3, "SELECT LEVEL");
@@ -151,6 +154,7 @@ static unsigned int select_screen(void)
         for (c = 0; c < GRID_COLS; c++)
             draw_cell(c, r, (unsigned char)(c == col && r == row));
     SMS_displayOn();
+    disp_off = 0;
     wait_release();
 
     for (;;) {
