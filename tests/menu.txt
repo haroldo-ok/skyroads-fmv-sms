@@ -45,6 +45,13 @@ screenshot shots/menu_game.ppm
 echo === and it plays ===
 expect ship_y == 10240
 hold up
-run 200
+# Drive briefly and confirm the level is live and advancing. This used to
+# `run 200`, which was fine only because the engine was slow: the physics now
+# runs far enough in 200 frames to reach the real hole in the centre lane at
+# grid row 20 (vid_pos 160), where blind full throttle correctly dies. The
+# point of this test is that the menu hands off to a playable level, not that
+# level 1 can be cleared without steering.
+run 60
 expect end_state == 0
+expect vid_pos > 24
 expect in_menu == 0

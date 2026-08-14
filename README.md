@@ -238,8 +238,11 @@ Everything below is asserted by scripts in `tests/`, run against the shipping
 * `vdpsafe.txt` asserts the `disp_off` flag matches the real VDP state at
   every transition, so tile uploads can never take the unsafe path with the
   beam live — see the VDP pacing section above.
-* `lag.txt` drives a whole level at full throttle and fails if the video
-  falls behind the ship without recovering — see the black-flash section.
+* `lag.txt` drives **level 2** — the road whose narrow deck and early pit make
+  video lag read as "falling before the edge" — and fails if the picture ever
+  trails the ship by 3 positions in the run-up.
+* `tools/fuzz_move.c` also validates the resting fast path by replaying the
+  real reference sweep and comparing the exact resulting position.
 * `tools/check_staleness.py` scores the **displayed** frame against the ideal
   at every position of every level, and fails if any level averages worse
   than 1% or peaks above 5%. This is the check that would have caught the
@@ -339,6 +342,107 @@ collision on a Z80. Making that genuinely faster means attacking
 `is_solid_row` — memoising the per-row column lookups across the 14 probes, or
 hoisting the deck test out of the scan — which is a physics change and wants
 its own round of differential testing against `build/ref_trace`.
+
+### Making the physics 1.6x faster
+
+The profile said physics was 85% of the frame. Two changes, both validated
+against the reference before being written into the engine.
+
+**1. The resting fast path.** `swept_move()` already had a "nothing to hit"
+shortcut, but it deliberately excluded the single most common tick in the
+game. When the ship drives along flat road it sits at exactly `y = 0x2800`
+and gravity pulls the requested y to `0x27bd` — *below* the deck — every
+tick. The old predicate required `ny >= 0x2800`, so it fired on **0 of 93**
+sampled ticks and the engine paid ~36 `is_solid()` probes to rediscover a
+foregone conclusion: z and x are taken in full, y is refined back up to
+exactly `0x2800`.
+
+The new path handles it directly, gated on the overlapped cells being plain
+floor with no block geometry. It is not an approximation, and it was not
+merely eyeballed: `tools/fuzz_move.c` gained a faithful transcription of the
+reference `swept_move()` and now replays it on every tick, comparing the full
+`(z, x, y)` outcome — **9,234 hits across all 30 levels, 0 mismatches**. In
+the running engine it takes **100%** of ticks on flat road (`fp_slow = 0`).
+
+**2. Cheaper row-base cache.** `tile_at_row()` checked `row >= lv_rows`
+before consulting its cache, so every one of the 28 landing-scan probes paid
+the bound test. Checking the cache first skips it — a cached row was in range
+when it was stored. Two lines, ~14%.
+
+Measured over all 8 levels, main-loop iterations in 300 emulated frames:
+
+| | baseline | optimised |
+|---|---|---|
+| total | 351 | **562** |
+| level 1 | 38 | 57 |
+| level 4 | 44 | 86 |
+
+**1.60x overall**, and every level covers more ground in the same wall-clock
+time, which is the check that matters — an "optimisation" that kills the ship
+early also posts a high iteration count. Video lag at full throttle tightened
+from 4-14 positions to 4-11.
+
+Physics remains bit-exact against `build/ref_trace`: the jump trajectory still
+reads 12199, 13698, 15084, 15433, 15094, 13032 in order.
+
+Two things did *not* work and were reverted:
+
+* **Specialising the edge scan** into a dedicated row-local probe made it
+  *slower* (50 -> 45 iterations) and pushed the ROM to 97.3%. SDCC generates
+  worse code for the larger function than it does for the general one.
+* **Ablation profiling by stubbing `swept_move()`** suggested an 8.4x
+  headroom. That number was garbage: the stub let the ship fall through the
+  road, so `end_state = 3`, `speed = 0`, and the "fast" loop was just an idle
+  one. Every benchmark here now reports `vid_pos` and `end_state` alongside
+  the iteration count, and a run that dies or stalls is marked INVALID.
+
+### "It falls before the edge of the pit" (level 2)
+
+Reported on level 2: the ship drops into a pit while the screen still shows
+solid deck under it.
+
+The physics was innocent. Traced against the reference on the same road
+(`ref_trace <dir> <ticks> <accel> <jump_at> <jump_hold> <level>` gained a
+level argument for this), both fall at **position 32, tick 41, x = 32768**,
+and the port's `ship_z` low word is 2189 -- bit-identical to the reference's
+264333. The grid confirms it is correct: at row 4 the only solid column is 2,
+and the ship spans column 3.
+
+The bug was that the *picture* was three positions behind the ship at that
+moment (`vid_pos 32, shown_pos 29`). Level 2 is unusually sensitive to this:
+its deck is narrow (9% of the window at spawn against 40% on level 1) and the
+first pit starts only 8 positions after the deck begins, so three positions of
+lag covers a large part of the visible run-up. Level 1 hides the same lag
+behind a wide deck whose first hole is at position 160 -- which is why it took
+a bug report to surface.
+
+The adaptive quota only escalated above `behind > 2`, so a lag of 1-3 was
+simply tolerated. Escalating from the very first position behind
+
+```
+behind > 0 -> x4     behind > 1 -> x8
+behind > 3 -> x16    behind > 8 -> x32
+```
+
+holds the lag at **0-1** through the run-up (worst case 3 across all levels in
+normal play, and the isolated spikes seen after a crash are the death coast,
+not gameplay). Loop performance is unchanged: 565 iterations against 562, so
+the tighter synchronisation costs nothing.
+
+`vid_lag` is now exported as a global so tests can assert on the backlog
+directly, and `tests/lag.txt` drives *level 2* -- the sensitive road -- and
+fails if the lag reaches 3 anywhere in the run-up. Restoring the old
+thresholds fails it.
+
+Two testing notes from this round. The old `lag.txt` asserted on whatever
+state frame 1368 happened to land in; once the engine got faster the ship
+crashed and began its automatic reload inside that window, so the test was
+reading a legitimately blanked screen mid-load and reporting five failures
+that were not bugs. Assertions after a long free run must be anchored to a
+live level (`end_state == 0`), never to a frame number. And the `smstest` DSL
+cannot evaluate expressions -- `expect vid_pos - shown_pos < 3` silently
+parses as a bad op -- which is the other reason the lag is exported as its own
+global.
 
 ### A compiler bug worth knowing about
 

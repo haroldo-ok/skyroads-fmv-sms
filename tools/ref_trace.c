@@ -35,12 +35,13 @@ int main(int argc, char **argv)
     int accel = argc > 3 ? atoi(argv[3]) : 1;      /* throttle each tick */
     int jump_at = argc > 4 ? atoi(argv[4]) : -1;   /* tick to press jump  */
     int jump_hold = argc > 5 ? atoi(argv[5]) : 1;  /* how long to hold it */
+    int level = argc > 6 ? atoi(argv[6]) : 1;      /* road to load */
     static sr_assets a; static sr_road road; static sr_play p;
     char err[256];
     memset(&a, 0, sizeof a);
     a.io = (sr_io){ io_read_file, NULL };
     if (!sr_assets_load(&a, a.io, err, sizeof err)) { puts(err); return 1; }
-    if (!sr_assets_load_road(&a, 1, &road)) return 1;
+    if (!sr_assets_load_road(&a, level, &road)) return 1;
     sr_play_init(&p, &road, NULL, 0);
     p.autopilot_on = 0;                 /* the SMS port has no autopilot yet */
     printf("tick speed    z        pos  x      y     yvel  lasty ong sp  ed   res\n");
@@ -48,7 +49,7 @@ int main(int argc, char **argv)
         p.accel = accel; p.steer = 0;
         p.jumpkey = (jump_at >= 0 && t >= jump_at && t < jump_at + jump_hold);
         int r = sr_play_tick(&p);
-        if (jump_at >= 0 || t % 10 == 0 || r != SR_RES_RUNNING)
+        if (getenv("TRACE_ALL") || jump_at >= 0 || t % 10 == 0 || r != SR_RES_RUNNING)
             printf("%4d %5d %8lu %4lu %6u %5u %6d %5u %3d %3d %5d %d\n", t, (int)p.speed,
                    (unsigned long)p.z, (unsigned long)(p.z / 0x2000),
                    p.x, p.y, (int)p.yvel, p.last_new_y, (int)p.on_ground,

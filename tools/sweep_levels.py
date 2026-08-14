@@ -72,6 +72,14 @@ def script_for(level: int, rows: int) -> str:
         # throttle run above deliberately drives blind and often coasts into
         # a hole, so restart the level first and jump from the spawn, where
         # the deck is solid on every road.
+        # Release the throttle BEFORE restarting. The script used to leave
+        # `hold up` engaged across the restart, so the fresh level began
+        # accelerating from frame 0 and the ship had already coasted off the
+        # spawn by the time the jump was tested. That was harmless only
+        # while the engine was slow enough not to travel far in 40 frames;
+        # once physics got faster it drove straight off the short decks on
+        # levels 2 and 10. The jump must be judged from a standstill.
+        "hold none",
         "poke game_over 2",
         # the restart is driven by the game loop, not the poke: wait for the
         # reload to actually start (loading goes 1) before waiting for it to

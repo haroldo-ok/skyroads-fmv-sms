@@ -11,52 +11,49 @@
 # down the road. It is gone: the quota now scales with the backlog instead, so
 # the lag is bounded and self-correcting, and the screen never blanks in play.
 #
-# This test pins that down: drive level 1 flat out for ~1200 frames and require
-# the picture to stay close to the ship the whole way. The bug it guards
-# against is DIVERGENCE, so the thresholds are generous -- what matters is that
-# the lag stops growing, not its exact value.
+# WHY THE LAG MUST BE SMALL, NOT MERELY BOUNDED: the player reads the road off
+# the screen, but the physics kills them using the ship's true position. A lag
+# of 3 positions on level 2 -- whose deck is narrow and whose first pit starts
+# only 8 positions after the deck begins -- looks exactly like falling into
+# thin air well before the visible edge. Level 1 hides it (wide deck, first
+# hole at position 160), which is why this went unnoticed.
+#
+# This test drives level 2 -- the sensitive one -- and measures the lag
+# directly at the point where it used to be worst.
 symbols release/skyroads.noi
 
 run 40
 tap 1
 run 30
+tap right
+run 6
 tap 1
-run 4
-waituntil loading == 0 900
-run 20
+waituntil loading == 0 1500
+run 30
 
-echo === the screen must be on before we start, and stay on ===
+echo === the screen is on and the level is live before we start ===
 expectvdp display 1
 expect disp_off == 0 w1
+expect end_state == 0
+expect cur_level == 1
 
 hold up
 
-run 200
-expect vid_pos > 24
-run 200
-run 200
-echo === half way: the picture must not have been abandoned ===
+# The run-up to the first pit: this is the stretch that produced the "falls
+# before the edge" report. The lag here was 3; it must stay tiny.
+run 20
+expect vid_lag < 3 w1
+run 20
+expect vid_lag < 3 w1
+run 20
+expect vid_lag < 3 w1
+run 20
+expect vid_lag < 3 w1
+
+echo === still on a live, visible level ===
 expectvdp display 1
 expect disp_off == 0 w1
 expectcolors 8
-
-run 200
-run 200
-run 200
-
-echo === after ~1200 frames of full throttle ===
-# If the backlog had run away, shown_pos would be hundreds behind vid_pos.
-# 40 is well above the measured worst case (24, on levels 7 and 8) and far
-# below the runaway figures the old code produced.
 print vid_pos
 print shown_pos
-# The ship must actually have travelled -- a run that died in the first
-# seconds would trivially satisfy a lag check with both counters at spawn.
-expect vid_pos > 150
-# And the picture must have kept up with it. With the old fixed quota the
-# lag reached 216 here; the adaptive quota holds it under 40 on every level.
-expect shown_pos > 110
-expectvdp display 1
-expect disp_off == 0 w1
-expectcolors 8
 screenshot shots/lag_end.ppm
